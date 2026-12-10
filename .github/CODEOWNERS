@@ -1,0 +1,37 @@
+# Default repository owner
+
+- @Subhas6033
+
+# Applications
+
+/apps/web/ @Subhas6033
+/apps/server/ @Subhas6033
+/apps/workers/ @Subhas6033
+
+# Shared packages
+
+/packages/ @Subhas6033
+
+# Infrastructure and deployment
+
+/infrastructure/ @Subhas6033
+/docker-compose.yml @Subhas6033
+/docker-compose.prod.yml @Subhas6033
+
+# GitHub configuration
+
+/.github/ @Subhas6033
+
+# Documentation
+
+/docs/ @Subhas6033
+/README.md @Subhas6033
+/CONTRIBUTING.md @Subhas6033
+/SECURITY.md @Subhas6033
+
+# Workspace configuration
+
+/package.json @Subhas6033
+/pnpm-workspace.yaml @Subhas6033
+/pnpm-lock.yaml @Subhas6033
+/turbo.json @Subhas6033
