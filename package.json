@@ -1,0 +1,35 @@
+{
+  "name": "careerping",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "start": "turbo run start",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "dev:web": "pnpm --filter @careerping/web dev",
+    "dev:server": "pnpm --filter @careerping/server dev",
+    "dev:workers": "pnpm --filter @careerping/workers dev",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "clean": "bash scripts/clean.sh"
+  },
+  "packageManager": "pnpm@10.0.0",
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.7.0",
+    "prettier": "^3.10.2",
+    "turbo": "^2.11.14",
+    "typescript": "^7.0.2",
+    "typescript-eslint": "^8.75.0"
+  }
+}

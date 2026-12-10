@@ -1,0 +1,36 @@
+{
+  "name": "@careerping/collectors",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "@careerping/logger": "workspace:^",
+    "@careerping/shared": "workspace:^",
+    "axios": "^1.22.0",
+    "bottleneck": "^2.19.5",
+    "cheerio": "^1.2.0",
+    "rss-parser": "^3.13.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@careerping/typescript-config": "workspace:^",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@careerping/eslint-config",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./base": "./base.js"
+  },
+  "dependencies": {
+    "@eslint/js": "^10.0.1",
+    "globals": "^17.15.0",
+    "typescript-eslint": "^8.75.0"
+  }
+}

@@ -1,0 +1,43 @@
+# Local development
+
+![Local topology](../assets/deployment.svg)
+
+## Setup
+
+From `~/Desktop/CareerPing`, use the repository's compatible Node.js and pnpm versions. Run `pnpm install --frozen-lockfile`. Configure Atlas database user permissions and IP access for the actual development network. Copy environment examples only if the destination does not exist; see [environment variables](environment-variables.md).
+
+```bash
+docker compose config --quiet
+docker compose up -d --wait
+docker compose ps
+redis-cli -p 6380 ping
+pnpm dev
+```
+
+The host Redis port is 6380, mapped to container 6379. Native Redis already listens on host 6379; leave it alone. MongoDB is remote Atlas, not Docker.
+
+In another terminal:
+
+```bash
+curl http://localhost:5000/api/v1/health
+pnpm lint
+pnpm test
+```
+
+To test a clean build, stop dev first:
+
+```bash
+pnpm clean
+pnpm exec turbo run typecheck --force
+pnpm exec turbo run build --force
+```
+
+Expected historical results: 21/21 typecheck tasks, 12/12 build tasks. Counts may change as tasks are added.
+
+## Troubleshooting
+
+- Port conflict: `ss -ltnp | grep -E ':6379|:6380'`; check root REDIS_PORT and server/worker REDIS_URL.
+- Atlas TLS: verify cluster state, database user, IP allowlist and DNS; never disable TLS validation.
+- Missing LayoutProps: preserve `next typegen && tsc --noEmit`.
+- Missing process types: check Node types in NodeNext configs.
+- Never run `docker compose down -v` or reset-db against a shared database unless explicitly intended and backed up.
