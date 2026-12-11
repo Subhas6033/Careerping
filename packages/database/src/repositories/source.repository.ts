@@ -1,7 +1,7 @@
 import { SourceStatus, sourceSchema, type SourceDto, type SourceInput } from "@careerping/shared";
-import { Types } from "mongoose";
+import { Types, type ClientSession } from "mongoose";
 import { Company } from "../models/company.model.js";
-import { Source, type SourceRecord } from "../models/source.model.js";
+import { Source, type SourceRecord, type CollectionWindow } from "../models/source.model.js";
 import { isDuplicateKeyError } from "../utils/duplicate-key.js";
 import { parseObjectId } from "../utils/object-id.js";
 import { sanitizeError } from "../utils/safe-error.js";
@@ -100,10 +100,111 @@ export const sourceRepository = {
     }));
   },
 
-  async recordSuccess(id: string, observation: SourceHealthObservation): Promise<boolean> {
+  async listCollectionCandidates(now: Date, limit: number) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_DUE_SOURCE_BATCH) {
+      throw new RangeError("Invalid collection scheduling batch size");
+    }
+    const [due, recovery] = await Promise.all([
+      Source.find({
+        isEnabled: true,
+        nextCollectionAt: { $lte: now },
+        "collectionWindow.scheduledAt": null,
+      })
+        .select("_id nextCollectionAt")
+        .sort({ nextCollectionAt: 1, _id: 1 })
+        .limit(limit)
+        .lean(),
+      Source.find({
+        collectionWindow: { $exists: true },
+        "collectionWindow.reviewAt": { $lte: now },
+      })
+        .select("_id collectionWindow")
+        .sort({ "collectionWindow.reviewAt": 1, _id: 1 })
+        .limit(limit)
+        .lean(),
+    ]);
+    return [...due, ...recovery]
+      .map((source) => ({
+        id: source._id.toString(),
+        dueAt: source.collectionWindow?.reviewAt ?? source.nextCollectionAt,
+        window: source.collectionWindow,
+      }))
+      .sort(
+        (left, right) =>
+          left.dueAt.getTime() - right.dueAt.getTime() || left.id.localeCompare(right.id),
+      )
+      .slice(0, limit);
+  },
+
+  async reserveCollectionWindow(
+    id: string,
+    dueAt: Date,
+    now: Date,
+    reviewAt: Date,
+    existing?: CollectionWindow,
+  ): Promise<CollectionWindow | null> {
+    const source = await Source.findOneAndUpdate(
+      {
+        _id: parseObjectId(id),
+        ...(existing
+          ? {
+              "collectionWindow.scheduledAt": existing.scheduledAt,
+              "collectionWindow.reviewAt": dueAt,
+            }
+          : { isEnabled: true, nextCollectionAt: dueAt, collectionWindow: { $exists: false } }),
+      },
+      {
+        $set: existing
+          ? { "collectionWindow.reviewAt": reviewAt }
+          : { collectionWindow: { scheduledAt: dueAt, reservedAt: now, reviewAt } },
+      },
+      { returnDocument: "after", writeConcern: { w: "majority" } },
+    )
+      .select("collectionWindow")
+      .lean();
+    return source?.collectionWindow ?? null;
+  },
+
+  async getCollectionWindow(id: string) {
+    return Source.findById(parseObjectId(id)).select("collectionWindow isEnabled").lean();
+  },
+
+  async beginCollectionWindow(id: string, scheduledAt: Date, deadline: Date) {
+    await Source.updateOne(
+      {
+        _id: parseObjectId(id),
+        isEnabled: true,
+        "collectionWindow.scheduledAt": scheduledAt,
+        "collectionWindow.deadline": { $exists: false },
+      },
+      { $set: { "collectionWindow.deadline": deadline } },
+      { writeConcern: { w: "majority" } },
+    );
+    return this.getCollectionWindow(id);
+  },
+
+  async releaseCollectionWindow(
+    id: string,
+    scheduledAt: Date,
+    nextCollectionAt: Date,
+    session: ClientSession,
+  ): Promise<boolean> {
+    const result = await Source.updateOne(
+      { _id: parseObjectId(id), "collectionWindow.scheduledAt": scheduledAt },
+      { $unset: { collectionWindow: 1 }, $set: { nextCollectionAt } },
+      { session },
+    );
+    return result.modifiedCount === 1;
+  },
+
+  async recordSuccess(
+    id: string,
+    observation: SourceHealthObservation,
+    session?: ClientSession,
+  ): Promise<boolean> {
     validateHealthObservation(observation);
     const result = await Source.updateOne(
-      healthFilter(id, observation.checkedAt),
+      healthFilter(id, observation.checkedAt, session !== undefined),
       {
         $set: {
           lastCheckedAt: observation.checkedAt,
@@ -114,7 +215,7 @@ export const sourceRepository = {
         },
         $unset: { lastError: 1 },
       },
-      { runValidators: true },
+      { runValidators: true, session },
     );
     return result.modifiedCount === 1;
   },
@@ -123,12 +224,13 @@ export const sourceRepository = {
     id: string,
     observation: SourceHealthObservation,
     error: unknown,
+    session?: ClientSession,
   ): Promise<boolean> {
     validateHealthObservation(observation);
     const safeError = sanitizeError(error);
     const failureCount = { $add: [{ $ifNull: ["$consecutiveFailures", 0] }, 1] };
     const result = await Source.updateOne(
-      healthFilter(id, observation.checkedAt),
+      healthFilter(id, observation.checkedAt, session !== undefined),
       [
         {
           $set: {
@@ -143,7 +245,7 @@ export const sourceRepository = {
           },
         },
       ],
-      { timestamps: false, updatePipeline: true  },
+      { timestamps: false, updatePipeline: true, session },
     );
     return result.modifiedCount === 1;
   },
@@ -152,7 +254,7 @@ export const sourceRepository = {
     const source = await Source.findByIdAndUpdate(
       parseObjectId(id),
       { $set: { isEnabled: true } },
-      { new: true },
+      { returnDocument: "after" },
     );
     return source ? toSourceDto(source) : null;
   },
@@ -161,16 +263,19 @@ export const sourceRepository = {
     const source = await Source.findByIdAndUpdate(
       parseObjectId(id),
       { $set: { isEnabled: false } },
-      { new: true },
+      { returnDocument: "after" },
     );
     return source ? toSourceDto(source) : null;
   },
 };
 
-function healthFilter(id: string, checkedAt: Date) {
+function healthFilter(id: string, checkedAt: Date, strictlyNewer: boolean) {
   return {
     _id: parseObjectId(id),
-    $or: [{ lastCheckedAt: { $lte: checkedAt } }, { lastCheckedAt: { $exists: false } }],
+    $or: [
+      { lastCheckedAt: strictlyNewer ? { $lt: checkedAt } : { $lte: checkedAt } },
+      { lastCheckedAt: { $exists: false } },
+    ],
   };
 }
 

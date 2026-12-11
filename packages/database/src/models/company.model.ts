@@ -1,4 +1,4 @@
-import { Schema, model, models, type HydratedDocument, type Model } from "mongoose";
+import mongoose, { Schema, model, type HydratedDocument, type Model } from "mongoose";
 import type { CompanyInput } from "@careerping/shared";
 
 export interface CompanyRecord extends Omit<CompanyInput, "isActive"> {
@@ -54,5 +54,5 @@ companySchema.index({ slug: 1 }, { unique: true, name: "company_slug_unique" });
 companySchema.index({ isActive: 1, name: 1, _id: 1 }, { name: "company_browse" });
 
 export const Company =
-  (models.Company as CompanyModelType | undefined) ??
+  (mongoose.models.Company as CompanyModelType | undefined) ??
   model<CompanyRecord>("Company", companySchema);

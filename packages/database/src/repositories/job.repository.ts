@@ -6,7 +6,7 @@ import {
   type JobObservationResult,
 } from "@careerping/shared";
 import mongoose from "mongoose";
-import { Types } from "mongoose";
+import { Types, type ClientSession } from "mongoose";
 import { Company } from "../models/company.model.js";
 import { Job, type JobRecord } from "../models/job.model.js";
 import { Source } from "../models/source.model.js";
@@ -59,7 +59,10 @@ const CONTENT_FIELDS = [
 ] as const;
 
 export const jobRepository = {
-  async upsertDiscoveredJob(input: DiscoveredJobInput): Promise<JobObservation> {
+  async upsertDiscoveredJob(
+    input: DiscoveredJobInput,
+    session?: ClientSession,
+  ): Promise<JobObservation> {
     const value = discoveredJobSchema.parse(input);
     const companyId = parseObjectId(value.companyId, "companyId");
     const sourceId = parseObjectId(value.sourceId, "sourceId");
@@ -67,10 +70,15 @@ export const jobRepository = {
     const observedAt = value.observedAt ? new Date(value.observedAt) : new Date();
     if (!Number.isFinite(observedAt.getTime()))
       throw new TypeError("observedAt must be a valid date");
-    const [companyExists, source] = await Promise.all([
-      Company.exists({ _id: companyId }),
-      Source.findById(sourceId).select({ companyId: 1 }).lean(),
-    ]);
+    const companyQuery = Company.exists({ _id: companyId }).session(session ?? null);
+    const sourceQuery = Source.findById(sourceId)
+      .select({ companyId: 1 })
+      .session(session ?? null)
+      .lean();
+    // The MongoDB driver does not support parallel operations in a transaction.
+    const [companyExists, source] = session
+      ? [await companyQuery, await sourceQuery]
+      : await Promise.all([companyQuery, sourceQuery]);
     if (!companyExists) throw new TypeError("Job company does not exist");
     if (!source || !source.companyId.equals(companyId))
       throw new TypeError("Job source does not belong to the supplied company");
@@ -83,7 +91,9 @@ export const jobRepository = {
       value.contentHash ?? hashJobContent({ ...value, ...(canonicalUrl ? { canonicalUrl } : {}) });
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const existing = await Job.findOne(identity).lean();
+      const existing = await Job.findOne(identity)
+        .session(session ?? null)
+        .lean();
       if (existing) {
         const current = toJobDto(existing);
         if (observedAt.getTime() < existing.lastSeenAt.getTime())
@@ -113,10 +123,12 @@ export const jobRepository = {
             $max: { lastSeenAt: observedAt },
             ...(reopening ? { $unset: { expiredAt: 1 } } : {}),
           },
-          { runValidators: true },
+          { runValidators: true, session },
         );
         if (update.modifiedCount === 1) {
-          const job = await Job.findById(existing._id).lean();
+          const job = await Job.findById(existing._id)
+            .session(session ?? null)
+            .lean();
           if (job)
             return {
               outcome: sameContent && !reopening ? "unchanged" : "updated",
@@ -149,20 +161,24 @@ export const jobRepository = {
             $max: { lastSeenAt: observedAt },
             $unset: { expiredAt: 1 },
           },
-          { upsert: true, runValidators: true },
+          { upsert: true, runValidators: true, session },
         );
-        const saved = await Job.findOne(identity).lean();
+        const saved = await Job.findOne(identity)
+          .session(session ?? null)
+          .lean();
         if (!saved) throw new Error("Job upsert completed without a readable document");
         return {
           outcome: update.upsertedCount === 1 ? "inserted" : "updated",
           job: toJobDto(saved),
         };
       } catch (error) {
-        if (!isDuplicateKeyError(error)) throw error;
+        if (session || !isDuplicateKeyError(error)) throw error;
       }
     }
 
-    const winner = await Job.findOne(identity).lean();
+    const winner = await Job.findOne(identity)
+      .session(session ?? null)
+      .lean();
     if (!winner) throw new Error("Concurrent job upsert did not produce a readable winner");
     return { outcome: "stale", job: toJobDto(winner) };
   },

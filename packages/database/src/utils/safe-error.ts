@@ -1,6 +1,7 @@
 const SENSITIVE_VALUE_PATTERNS = [
   /\bBearer\s+[^\s,;]+/gi,
   /(?:password|passwd|token|secret|api[_-]?key)=([^&\s]+)/gi,
+  /rediss?:\/\/[^\s]+/gi,
   /mongodb(?:\+srv)?:\/\/[^\s]+/gi,
   /https?:\/\/[^\s?]+\?[^\s]+/gi,
 ];

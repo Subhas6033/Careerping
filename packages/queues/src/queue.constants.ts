@@ -6,4 +6,5 @@ export const QUEUE_NAMES = {
   CLEANUP: "job-cleanup",
   SOURCE_HEALTH: "source-health",
   JOB_EXPIRATION: "job-expiration",
+  OUTBOX: "outbox",
 } as const;

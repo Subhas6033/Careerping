@@ -12,3 +12,4 @@ export * from "./types/company.types.js";
 export * from "./types/job.types.js";
 export * from "./types/pagination.types.js";
 export * from "./types/source.types.js";
+export * from "./schemas/collection.schema.js";

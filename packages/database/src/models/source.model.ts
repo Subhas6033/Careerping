@@ -1,6 +1,13 @@
-import { Schema, Types, model, models, type HydratedDocument, type Model } from "mongoose";
+import mongoose, { Schema, Types, model, type HydratedDocument, type Model } from "mongoose";
 import { isIP } from "node:net";
 import { JOB_SOURCE_PROVIDERS, SourceStatus, type JobSourceProvider } from "@careerping/shared";
+
+export interface CollectionWindow {
+  scheduledAt: Date;
+  reservedAt: Date;
+  reviewAt: Date;
+  deadline?: Date;
+}
 
 export interface SourceRecord {
   companyId: Types.ObjectId;
@@ -11,6 +18,7 @@ export interface SourceRecord {
   status: SourceStatus;
   pollingIntervalSeconds: number;
   nextCollectionAt: Date;
+  collectionWindow?: CollectionWindow;
   lastCheckedAt?: Date;
   lastSuccessfulAt?: Date;
   consecutiveFailures: number;
@@ -53,6 +61,18 @@ const sourceSchema = new Schema<SourceRecord>(
     },
     pollingIntervalSeconds: { type: Number, min: 60, max: 604800, default: 300, required: true },
     nextCollectionAt: { type: Date, default: Date.now, required: true },
+    collectionWindow: {
+      type: new Schema<CollectionWindow>(
+        {
+          scheduledAt: { type: Date, required: true },
+          reservedAt: { type: Date, required: true },
+          reviewAt: { type: Date, required: true },
+          deadline: Date,
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     lastCheckedAt: Date,
     lastSuccessfulAt: Date,
     consecutiveFailures: { type: Number, min: 0, default: 0, required: true },
@@ -120,7 +140,19 @@ sourceSchema.index(
   { unique: true, name: "source_identity_unique" },
 );
 sourceSchema.index({ isEnabled: 1, nextCollectionAt: 1, _id: 1 }, { name: "source_due_schedule" });
+sourceSchema.index(
+  { isEnabled: 1, "collectionWindow.scheduledAt": 1, nextCollectionAt: 1, _id: 1 },
+  { name: "source_admission_schedule" },
+);
+sourceSchema.index(
+  { "collectionWindow.reviewAt": 1, _id: 1 },
+  {
+    name: "source_window_recovery",
+    partialFilterExpression: { collectionWindow: { $exists: true } },
+  },
+);
 sourceSchema.index({ status: 1, lastCheckedAt: -1 }, { name: "source_health_history" });
 
 export const Source =
-  (models.Source as SourceModelType | undefined) ?? model<SourceRecord>("Source", sourceSchema);
+  (mongoose.models.Source as SourceModelType | undefined) ??
+  model<SourceRecord>("Source", sourceSchema);

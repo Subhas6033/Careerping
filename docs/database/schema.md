@@ -54,3 +54,7 @@ Source `endpointUrl` is treated as untrusted: it must be an HTTP(S) URL without 
 ## Production migration
 
 Model indexes are explicit. Run `initializeCoreIndexes()` as a deliberate deployment/migration step before enabling ingestion, and review `verifyCoreIndexes()` output. Index creation does not drop indexes. Before adding unique indexes to an existing database, audit and resolve duplicate slugs, source identities, job identities, and run identities with a reviewed migration. Do not use automatic index dropping in production. Confirm query plans with `explain()` on representative Atlas data before increasing traffic.
+
+## Native Node ESM model initialization
+
+Mongoose 9 exposes its model registry through the default import as `mongoose.models`. Database models use that registry before registering their schemas. The native Node worker and server entry points use it when loading the compiled package.

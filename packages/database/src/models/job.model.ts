@@ -1,4 +1,4 @@
-import { Schema, Types, model, models, type HydratedDocument, type Model } from "mongoose";
+import mongoose, { Schema, Types, model, type HydratedDocument, type Model } from "mongoose";
 import {
   EMPLOYMENT_TYPES,
   EXPERIENCE_LEVELS,
@@ -176,4 +176,5 @@ jobSchema.index(
 jobSchema.index({ sourceId: 1, status: 1, lastSeenAt: -1 }, { name: "job_source_seen" });
 jobSchema.index({ companyId: 1, canonicalUrl: 1 }, { name: "job_company_canonical_candidate" });
 
-export const Job = (models.Job as JobModelType | undefined) ?? model<JobRecord>("Job", jobSchema);
+export const Job =
+  (mongoose.models.Job as JobModelType | undefined) ?? model<JobRecord>("Job", jobSchema);

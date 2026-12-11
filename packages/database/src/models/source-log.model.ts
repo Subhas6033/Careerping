@@ -1,13 +1,22 @@
-import { Schema, Types, model, models, type HydratedDocument, type Model } from "mongoose";
+import mongoose, { Schema, Types, model, type HydratedDocument, type Model } from "mongoose";
 
 export const SourceLogStatus = {
   RUNNING: "running",
   SUCCEEDED: "succeeded",
   PARTIALLY_SUCCEEDED: "partially_succeeded",
   FAILED: "failed",
+  INTERRUPTED: "interrupted",
+  STALE: "stale",
 } as const;
 
 export type SourceLogStatus = (typeof SourceLogStatus)[keyof typeof SourceLogStatus];
+
+export interface CollectionManifest {
+  observedAt: Date;
+  completeness: "complete" | "partial";
+  jobs: string[];
+  receipts: string[];
+}
 
 export interface SourceLogRecord {
   sourceId: Types.ObjectId;
@@ -24,6 +33,11 @@ export interface SourceLogRecord {
   expiredCount: number;
   snapshotComplete: boolean;
   error?: string;
+  manifest?: CollectionManifest;
+  staleCount?: number;
+  executionAttempts?: number;
+  executionToken?: string;
+  executionLeaseUntil?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -51,6 +65,22 @@ const sourceLogSchema = new Schema<SourceLogRecord>(
     failedCount: { type: Number, min: 0, default: 0, required: true },
     expiredCount: { type: Number, min: 0, default: 0, required: true },
     snapshotComplete: { type: Boolean, default: false, required: true },
+    manifest: {
+      type: new Schema<CollectionManifest>(
+        {
+          observedAt: { type: Date, required: true },
+          completeness: { type: String, enum: ["complete", "partial"], required: true },
+          jobs: { type: [String], required: true },
+          receipts: { type: [String], required: true },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    staleCount: { type: Number, min: 0 },
+    executionAttempts: { type: Number, min: 0 },
+    executionToken: String,
+    executionLeaseUntil: Date,
     error: { type: String, trim: true, maxlength: 500 },
   },
   { timestamps: true, strict: "throw", collection: "sourceLogs" },
@@ -72,5 +102,5 @@ sourceLogSchema.index({ sourceId: 1, startedAt: -1 }, { name: "source_log_histor
 sourceLogSchema.index({ status: 1, startedAt: -1 }, { name: "source_log_status_history" });
 
 export const SourceLog =
-  (models.SourceLog as SourceLogModelType | undefined) ??
+  (mongoose.models.SourceLog as SourceLogModelType | undefined) ??
   model<SourceLogRecord>("SourceLog", sourceLogSchema);
