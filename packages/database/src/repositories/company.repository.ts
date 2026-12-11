@@ -1,5 +1,9 @@
 import {
   companySchema,
+  publicCompanySchema,
+  type CompanyListQuery,
+  type Page,
+  type PublicCompany,
   companyUpdateSchema,
   offsetPaginationSchema,
   type CompanyDto,
@@ -8,7 +12,14 @@ import {
 import { Types } from "mongoose";
 import { Company, type CompanyRecord } from "../models/company.model.js";
 import { isDuplicateKeyError } from "../utils/duplicate-key.js";
-import { offsetForPage } from "../utils/pagination.js";
+import {
+  offsetForPage,
+  readPublicCursor,
+  writePublicCursor,
+  literalPrefix,
+  InvalidPublicCursorError,
+} from "../utils/pagination.js";
+import { safePublicUrl } from "../utils/canonical-url.js";
 import { parseObjectId } from "../utils/object-id.js";
 
 export interface CompanyListOptions {
@@ -38,6 +49,43 @@ export const companyRepository = {
     const company = await Company.findOne({ slug: value.slug });
     if (!company) throw new Error("Company upsert completed without a readable document");
     return toCompanyDto(company);
+  },
+
+  async listPublic(query: CompanyListQuery): Promise<Page<PublicCompany>> {
+    const { cursor, limit, q, sort } = query;
+    const direction = sort === "name_desc" ? -1 : 1;
+    const match: Record<string, unknown>[] = [publicCompanies];
+    if (q) match.push({ $or: [{ name: literalPrefix(q) }, { slug: literalPrefix(q) }] });
+    if (cursor) {
+      const { value, id } = readPublicCursor(cursor, "companies", query);
+      if (!value || value.length > 160) throw new InvalidPublicCursorError();
+      const comparison = direction === 1 ? "$gt" : "$lt";
+      match.push({
+        $or: [{ name: { [comparison]: value } }, { name: value, _id: { [comparison]: id } }],
+      });
+    }
+    const rows = await Company.find({ $and: match })
+      .select(companyDirectoryFields)
+      .sort({ name: direction, _id: direction })
+      .limit(limit + 1)
+      .maxTimeMS(2000)
+      .lean();
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      items: page.map(toPublicCompany),
+      ...(last && rows.length > limit
+        ? { nextCursor: writePublicCursor("companies", query, last.name, last._id) }
+        : {}),
+    };
+  },
+
+  async findPublicById(id: string): Promise<PublicCompany | null> {
+    const row = await Company.findOne({ ...publicCompanies, _id: parseObjectId(id) })
+      .select(companyDirectoryFields)
+      .maxTimeMS(2000)
+      .lean();
+    return row ? toPublicCompany(row) : null;
   },
 
   async findById(id: string): Promise<CompanyDto | null> {
@@ -93,6 +141,21 @@ export const companyRepository = {
     return company ? toCompanyDto(company) : null;
   },
 };
+
+const publicCompanies = { isPublic: true, isActive: true };
+const companyDirectoryFields =
+  "name slug website careersUrl logoUrl description industry headquarters";
+
+function toPublicCompany(row: CompanyRecord & { _id: Types.ObjectId }): PublicCompany {
+  return publicCompanySchema.parse({
+    ...row,
+    id: row._id.toHexString(),
+    website: safePublicUrl(row.website),
+    careersUrl: safePublicUrl(row.careersUrl),
+    logoUrl: safePublicUrl(row.logoUrl),
+    description: row.description?.replaceAll("<", "‹").replaceAll(">", "›"),
+  });
+}
 
 function toCompanyDto(record: CompanyRecord & { _id: Types.ObjectId }): CompanyDto {
   return {

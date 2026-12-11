@@ -23,3 +23,14 @@ These named indexes are declared by the Mongoose models and are aligned to repos
 `initializeCoreIndexes()` calls Mongoose `createIndexes()` for the four core models. It creates declared indexes and never drops them. `verifyCoreIndexes()` reports missing named indexes. Neither is run automatically by the API or worker. Apply them through a reviewed deployment migration before ingestion traffic. Existing duplicate data can prevent unique-index creation; audit and resolve it first. Mongoose's `unique` option is an index declaration, not document validation.
 
 No TTL index is declared. Define a retention policy and review its operational effect before deleting source logs. Verify actual query plans with Atlas `explain()` before adding further indexes; indexes increase write and storage costs.
+
+## Public API indexes
+
+| Collection | Name | Keys and purpose |
+| --- | --- | --- |
+| jobs | `job_public_recent` | `discoveredAt`, `_id` descending for public browse |
+| jobs | `job_public_company_recent` | `companyId`, then discovery and ID descending |
+| jobs | `job_public_keyword` | Text keys for title, description, location, department, and category |
+| companies | `company_public_name_cursor` | `name`, `_id` ascending for directory browse |
+
+Job indexes are partial on active approved jobs. The directory index is partial on active approved companies. Queries traverse the date or name indexes in either direction. Public job reads join on the company's indexed ID and then enforce company approval. No production indexes are dropped automatically.

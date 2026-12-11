@@ -1,20 +1,34 @@
 import {
   JobStatus,
   discoveredJobSchema,
+  publicJobDetailSchema,
+  publicJobListItemSchema,
+  type JobListQuery,
+  type Page,
+  type PublicJobDetail,
+  type PublicJobListItem,
   type DiscoveredJobInput,
   type JobDto,
   type JobObservationResult,
 } from "@careerping/shared";
 import mongoose from "mongoose";
-import { Types, type ClientSession } from "mongoose";
+import { Types, type ClientSession, type PipelineStage } from "mongoose";
 import { Company } from "../models/company.model.js";
 import { Job, type JobRecord } from "../models/job.model.js";
 import { Source } from "../models/source.model.js";
 import { SourceLog, SourceLogStatus } from "../models/source-log.model.js";
-import { canonicalizeUrl } from "../utils/canonical-url.js";
+import { canonicalizeUrl, safePublicUrl } from "../utils/canonical-url.js";
 import { hashJobContent } from "../utils/content-hash.js";
 import { isDuplicateKeyError } from "../utils/duplicate-key.js";
-import { decodeJobCursor, encodeJobCursor, parsePagination } from "../utils/pagination.js";
+import {
+  decodeJobCursor,
+  encodeJobCursor,
+  parsePagination,
+  readPublicCursor,
+  writePublicCursor,
+  literalPrefix,
+  InvalidPublicCursorError,
+} from "../utils/pagination.js";
 import { parseObjectId } from "../utils/object-id.js";
 
 const MAX_SNAPSHOT_EXTERNAL_IDS = 10_000;
@@ -132,7 +146,7 @@ export const jobRepository = {
           },
           {
             $set: {
-              ...(!sameContent ? mutable : {}),
+              ...(!sameContent ? { ...mutable, isPublic: false } : {}),
               ...(reopening ? { status: JobStatus.ACTIVE } : {}),
               ...(!sameContent && incomingHash ? { contentHash: incomingHash } : {}),
             },
@@ -159,6 +173,7 @@ export const jobRepository = {
           {
             $set: {
               ...mutable,
+              isPublic: false,
               status: JobStatus.ACTIVE,
               ...(insertHash ? { contentHash: insertHash } : {}),
             },
@@ -198,6 +213,101 @@ export const jobRepository = {
     return { outcome: "stale", job: toJobDto(winner) };
   },
 
+  async listPublic(query: JobListQuery): Promise<Page<PublicJobListItem>> {
+    const {
+      cursor,
+      limit,
+      sort,
+      q,
+      title,
+      companyId,
+      workMode,
+      employmentType,
+      experienceLevel,
+      discoveredFrom,
+      discoveredTo,
+      publishedFrom,
+      publishedTo,
+      location,
+      country,
+      department,
+      category,
+    } = query;
+    const direction = sort === "oldest" ? 1 : -1;
+    const match: Record<string, unknown> = { ...publicJobFilter };
+    if (q) match.$text = { $search: q, $language: "none" };
+    if (companyId) match.companyId = parseObjectId(companyId);
+    if (title) match.title = literalPrefix(title);
+    for (const [field, value] of Object.entries({ location, country, department, category })) {
+      if (value) match[field] = literalPrefix(value, true);
+    }
+    if (workMode) match.workMode = workMode;
+    if (employmentType) match.employmentType = employmentType;
+    if (experienceLevel) match["experience.level"] = experienceLevel;
+    const discovered = publicDateRange(discoveredFrom, discoveredTo);
+    const published = publicDateRange(publishedFrom, publishedTo);
+    if (discovered) match.discoveredAt = discovered;
+    if (published) match.publishedAt = published;
+    if (cursor) {
+      const position = readPublicCursor(cursor, "jobs", query);
+      const value = new Date(position.value);
+      if (!Number.isFinite(value.getTime()) || value.toISOString() !== position.value)
+        throw new InvalidPublicCursorError();
+      const comparison = direction === 1 ? "$gt" : "$lt";
+      match.$or = [
+        { discoveredAt: { [comparison]: value } },
+        { discoveredAt: value, _id: { [comparison]: position.id } },
+      ];
+    }
+    const ordering = { $sort: { discoveredAt: direction, _id: direction } } as const;
+    const join = publicCompanyJoin();
+    const rows = await Job.aggregate<PublicJobRow>([
+      { $match: match },
+      // Browse can use an index-ordered scan. Search joins before its bounded top-k sort.
+      ...(q ? [{ $project: { ...publicJobFields, companyId: 1 } }] : []),
+      ...(q ? [...join, ordering] : [ordering, ...join]),
+      { $limit: limit + 1 },
+      { $project: publicJobFields },
+    ]).option({ maxTimeMS: 2000, allowDiskUse: false });
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      items: page.map((row) => publicJobListItemSchema.parse(publicJobBase(row))),
+      ...(last && rows.length > limit
+        ? {
+            nextCursor: writePublicCursor("jobs", query, last.discoveredAt.toISOString(), last._id),
+          }
+        : {}),
+    };
+  },
+
+  async findPublicById(id: string): Promise<PublicJobDetail | null> {
+    const [row] = await Job.aggregate<PublicJobRow>([
+      { $match: { ...publicJobFilter, _id: parseObjectId(id) } },
+      ...publicCompanyJoin(),
+      {
+        $project: {
+          ...publicJobFields,
+          description: 1,
+          skills: 1,
+          education: 1,
+          graduationEligibility: 1,
+          salary: 1,
+          currency: 1,
+          jobUrl: 1,
+          applyUrl: 1,
+        },
+      },
+    ]).option({ maxTimeMS: 2000 });
+    if (!row) return null;
+    return publicJobDetailSchema.parse({
+      ...publicJobBase(row),
+      description: row.description?.replaceAll("<", "‹").replaceAll(">", "›"),
+      jobUrl: safePublicUrl(row.jobUrl),
+      applyUrl: safePublicUrl(row.applyUrl),
+    });
+  },
+
   async findById(id: string): Promise<JobDto | null> {
     const job = await Job.findById(parseObjectId(id)).lean();
     return job ? toJobDto(job) : null;
@@ -226,7 +336,7 @@ export const jobRepository = {
       ...(excludeJobId ? { _id: { $ne: parseObjectId(excludeJobId, "excludeJobId") } } : {}),
     };
     const jobs = await Job.find(filter)
-      .select(PUBLIC_JOB_PROJECTION)
+      .select(JOB_REPOSITORY_PROJECTION)
       .sort({ discoveredAt: -1, _id: -1 })
       .limit(limit)
       .lean();
@@ -250,7 +360,7 @@ export const jobRepository = {
       ];
     }
     const jobs = await Job.find(filter)
-      .select(PUBLIC_JOB_PROJECTION)
+      .select(JOB_REPOSITORY_PROJECTION)
       .sort({ discoveredAt: -1, _id: -1 })
       .limit(page.limit + 1)
       .lean();
@@ -373,7 +483,71 @@ async function validateCollectionJobSource(
   if (!source.companyExists) throw new TypeError("Job company does not exist");
 }
 
-const PUBLIC_JOB_PROJECTION =
+const publicJobFilter = { status: JobStatus.ACTIVE, isPublic: true };
+const publicJobFields = {
+  title: 1,
+  company: 1,
+  location: 1,
+  country: 1,
+  department: 1,
+  category: 1,
+  workMode: 1,
+  employmentType: 1,
+  experience: 1,
+  publishedAt: 1,
+  discoveredAt: 1,
+  status: 1,
+} as const;
+
+type PublicJobRow = JobRecord & {
+  _id: Types.ObjectId;
+  company: {
+    _id: Types.ObjectId;
+    name: string;
+    slug: string;
+    logoUrl?: string;
+  };
+};
+
+function publicCompanyJoin(): PipelineStage[] {
+  return [
+    {
+      $lookup: {
+        from: Company.collection.name,
+        localField: "companyId",
+        foreignField: "_id",
+        as: "company",
+        pipeline: [
+          { $match: { isPublic: true, isActive: true } },
+          { $project: { name: 1, slug: 1, logoUrl: 1 } },
+        ],
+      },
+    },
+    { $unwind: "$company" },
+  ];
+}
+
+function publicJobBase(row: PublicJobRow) {
+  return {
+    ...row,
+    id: row._id.toHexString(),
+    company: {
+      ...row.company,
+      id: row.company._id.toHexString(),
+      logoUrl: safePublicUrl(row.company.logoUrl),
+    },
+    discoveredAt: row.discoveredAt.toISOString(),
+    publishedAt: row.publishedAt?.toISOString(),
+  };
+}
+
+function publicDateRange(from?: string, to?: string) {
+  return from || to
+    ? { ...(from ? { $gte: new Date(from) } : {}), ...(to ? { $lte: new Date(to) } : {}) }
+    : undefined;
+}
+
+const JOB_REPOSITORY_PROJECTION =
   "companyId sourceId externalId title description department category location country workMode employmentType experience skills education graduationEligibility salary currency jobUrl canonicalUrl applyUrl contentHash publishedAt providerUpdatedAt discoveredAt firstSeenAt lastSeenAt expiredAt status sourceMetadata createdAt updatedAt";
 
 function toMutableFields(

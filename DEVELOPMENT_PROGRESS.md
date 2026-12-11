@@ -57,3 +57,11 @@ Update this file after each verified milestone. Record evidence, not estimated p
 - The reported Atlas run committed 207 of 727 observations in 90 seconds and continued processing without transaction retries or queue failures. The deterministic fixture now uses a validated per-run budget with a separate overall deadline for two polls and fixture overhead.
 - Queue diagnostics expose both queue-wide and run-scoped counts. Integration fixtures retire their sources between tests because prior test sources can become due again during long Atlas runs and enter a later test's Redis namespace.
 - Verified the targeted fixture with the 600-second override on isolated local services. Both 727-job runs finalized. The full suite passed 119 tests and skipped the opt-in live smoke. No isolated Atlas URI was available for this verification.
+
+## Phase 4 job discovery and company directory
+
+- Implemented seven versioned Express read endpoints with shared browser-safe response schemas, strict filters, cursor pagination, and bounded MongoDB queries. Public jobs and companies require explicit approval. A detected job content change withdraws approval.
+- Added synthetic development fixtures, partial indexes for public browsing, and a native text index for keyword search. See the [API contract](docs/api/jobs.md) and [index requirements](docs/database/indexes.md).
+- Verified forced lint (12/12 tasks), typecheck (21/21), tests (12/12), and build (12/12). Vitest reported 141 passed, zero failed, and one skipped opt-in live provider test. Integration tests used isolated local MongoDB and Redis.
+- Verified the compiled server with an empty development database, then seeded it twice and confirmed six public jobs and two public companies. Checked health, listings, details, search, filtering, pagination, 400 and 404 responses, and clean SIGTERM shutdown.
+- Deferred frontend integration, publisher tooling, automatic expiration, and production query benchmarking.

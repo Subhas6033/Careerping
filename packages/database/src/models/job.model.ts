@@ -24,6 +24,7 @@ export interface JobRecord extends Omit<
   lastSeenAt: Date;
   expiredAt?: Date;
   status: JobStatus;
+  isPublic?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -131,6 +132,7 @@ const jobSchema = new Schema<JobRecord>(
     contentHash: { type: String, trim: true, maxlength: 256 },
     publishedAt: Date,
     providerUpdatedAt: Date,
+    isPublic: { type: Boolean, default: false },
     discoveredAt: { type: Date, required: true, default: Date.now },
     firstSeenAt: { type: Date, required: true, default: Date.now },
     lastSeenAt: { type: Date, required: true, default: Date.now },
@@ -190,6 +192,26 @@ jobSchema.index(
 );
 jobSchema.index({ sourceId: 1, status: 1, lastSeenAt: -1 }, { name: "job_source_seen" });
 jobSchema.index({ companyId: 1, canonicalUrl: 1 }, { name: "job_company_canonical_candidate" });
+
+const publicJobs = { status: JobStatus.ACTIVE, isPublic: true };
+jobSchema.index(
+  { discoveredAt: -1, _id: -1 },
+  {
+    name: "job_public_recent",
+    partialFilterExpression: publicJobs,
+  },
+);
+jobSchema.index(
+  { companyId: 1, discoveredAt: -1, _id: -1 },
+  {
+    name: "job_public_company_recent",
+    partialFilterExpression: publicJobs,
+  },
+);
+jobSchema.index(
+  { title: "text", description: "text", location: "text", department: "text", category: "text" },
+  { name: "job_public_keyword", partialFilterExpression: publicJobs, default_language: "none" },
+);
 
 export const Job =
   (mongoose.models.Job as JobModelType | undefined) ?? model<JobRecord>("Job", jobSchema);

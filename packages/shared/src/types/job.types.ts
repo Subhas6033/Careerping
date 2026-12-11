@@ -1,3 +1,9 @@
+import type { z } from "zod";
+import type {
+  jobListQuerySchema,
+  publicJobListItemSchema,
+  publicJobDetailSchema,
+} from "../schemas/job.schema.js";
 import type { EmploymentType, SalaryPeriod } from "../constants/job-types.js";
 import type { WorkMode } from "../constants/work-modes.js";
 import type { ExperienceLevel } from "../constants/experience-levels.js";
@@ -62,7 +68,7 @@ export interface DiscoveredJobInput {
   sourceMetadata?: SafeJobMetadata;
 }
 
-/** Public DTO uses string IDs and ISO dates; it contains no persistence objects. */
+/** Internal repository DTO with string IDs and ISO dates. */
 export interface JobDto {
   id: string;
   companyId: string;
@@ -99,3 +105,7 @@ export interface JobDto {
 }
 
 export type JobObservationResult = "inserted" | "updated" | "unchanged" | "stale";
+
+export type JobListQuery = z.output<typeof jobListQuerySchema>;
+export type PublicJobListItem = z.output<typeof publicJobListItemSchema>;
+export type PublicJobDetail = z.output<typeof publicJobDetailSchema>;
