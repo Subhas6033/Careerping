@@ -9,7 +9,7 @@ import {
 } from "@careerping/queues";
 import { dispatchProcessing } from "../services/collection/collection.service.js";
 
-const REVIEW_MS = 30_000;
+const MAX_REVIEW_INTERVAL_MS = 30_000;
 
 export interface SchedulerOptions {
   intervalMs: number;
@@ -31,7 +31,7 @@ export async function scheduleDueCollections(options: SchedulerOptions, stopped 
         sourceId,
         candidate.dueAt,
         new Date(now),
-        new Date(now + REVIEW_MS),
+        new Date(now + Math.min(options.intervalMs, MAX_REVIEW_INTERVAL_MS)),
         candidate.window,
       );
       if (!window) continue;
@@ -52,7 +52,7 @@ export async function scheduleDueCollections(options: SchedulerOptions, stopped 
         await sourceLogRepository.finalizeWindow(sourceId, runId, window.scheduledAt);
         continue;
       }
-      const execution = await sourceLogRepository.getExecution(sourceId, runId);
+      const execution = await sourceLogRepository.getExecution(sourceId, runId, false);
       if (execution && execution.status !== "running") {
         await sourceLogRepository.finalizeWindow(sourceId, runId, window.scheduledAt);
         continue;

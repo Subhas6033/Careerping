@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { CollectorRegistry } from "@careerping/collectors";
+import { createProductionCollectorRegistry } from "@careerping/collectors";
 import { workerSchema } from "@careerping/config";
 import { connectDB, disconnectDB, initializeCoreIndexes } from "@careerping/database";
 import { logger } from "@careerping/logger";
@@ -92,7 +92,13 @@ async function start() {
   if (workerConnection && roles.collection && processing) {
     workers.push(
       createCollectionWorker(
-        new CollectorRegistry(),
+        createProductionCollectorRegistry({
+          timeoutMs: env.GREENHOUSE_REQUEST_TIMEOUT_MS,
+          maxResponseBytes: env.GREENHOUSE_MAX_RESPONSE_BYTES,
+          concurrency: env.GREENHOUSE_PROVIDER_CONCURRENCY,
+          requestsPerMinute: env.GREENHOUSE_REQUESTS_PER_MINUTE,
+          maxJobs: env.GREENHOUSE_MAX_JOBS,
+        }),
         processingProducer(processing),
         {
           connection: workerConnection,

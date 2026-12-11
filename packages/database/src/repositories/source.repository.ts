@@ -65,6 +65,19 @@ export const sourceRepository = {
     return toSourceDto(source);
   },
 
+  async findByIdentity(
+    companyId: string,
+    provider: SourceRecord["provider"],
+    externalKey: string,
+  ): Promise<SourceDto | null> {
+    const source = await Source.findOne({
+      companyId: parseObjectId(companyId, "companyId"),
+      provider,
+      externalKey,
+    });
+    return source ? toSourceDto(source) : null;
+  },
+
   async findById(id: string): Promise<SourceDto | null> {
     const source = await Source.findById(parseObjectId(id));
     return source ? toSourceDto(source) : null;

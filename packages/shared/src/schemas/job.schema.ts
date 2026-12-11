@@ -68,6 +68,16 @@ const safeMetadataSchema = z
     requisitionId: z.string().trim().max(180).optional(),
     jobCode: z.string().trim().max(180).optional(),
     locationId: z.string().trim().max(180).optional(),
+    offices: z
+      .array(
+        z.strictObject({
+          id: z.string().min(1).max(180),
+          name: z.string().trim().min(1).max(180),
+          location: z.string().trim().max(300).optional(),
+        }),
+      )
+      .max(50)
+      .optional(),
   })
   .strict();
 
@@ -105,6 +115,7 @@ export const discoveredJobSchema = z
     canonicalUrl: optionalHttpUrl,
     applyUrl: optionalHttpUrl,
     contentHash: z.string().trim().min(1).max(256).optional(),
+    providerUpdatedAt: z.iso.datetime({ offset: true }).optional(),
     publishedAt: z.string().datetime({ offset: true }).optional(),
     observedAt: z.string().datetime({ offset: true }).optional(),
     sourceMetadata: safeMetadataSchema.optional(),

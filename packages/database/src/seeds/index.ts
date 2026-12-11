@@ -1,3 +1,4 @@
+import { companyRepository } from "../repositories/company.repository.js";
 import { pathToFileURL } from "node:url";
 import mongoose from "mongoose";
 import { connectDB, disconnectDB } from "../connection.js";
@@ -5,12 +6,12 @@ import { initializeCoreIndexes } from "../utils/indexes.js";
 import { sanitizeError } from "../utils/safe-error.js";
 import { mongoUriForDatabase } from "../utils/mongo-uri.js";
 import { seedDevelopmentCompany } from "./companies.seed.js";
-import { seedDevelopmentSource } from "./sources.seed.js";
+import { manageGreenhouseDevelopmentSource, seedDevelopmentSource } from "./sources.seed.js";
 
 export { seedDevelopmentCompany } from "./companies.seed.js";
 export { seedDevelopmentSource } from "./sources.seed.js";
 
-export async function runDevelopmentSeeds(): Promise<void> {
+export async function runDevelopmentSeeds(mode = "fixtures"): Promise<void> {
   if (process.env.NODE_ENV !== "development")
     throw new Error("Seed command requires NODE_ENV=development");
   const uri = process.env.DEV_MONGODB_URI;
@@ -26,6 +27,39 @@ export async function runDevelopmentSeeds(): Promise<void> {
     if (mongoose.connection.name !== databaseName)
       throw new Error("Connected database does not match DEV_MONGODB_URI");
     await initializeCoreIndexes();
+    if (mode !== "fixtures") {
+      const slug = process.env.GREENHOUSE_COMPANY_SLUG;
+      if (
+        !slug ||
+        (["register-greenhouse", "enable-greenhouse"].includes(mode) &&
+          process.env.GREENHOUSE_BOARD_AUTHORIZED !== "true")
+      ) {
+        throw new Error(
+          "Set GREENHOUSE_COMPANY_SLUG and explicitly authorize registration or enablement",
+        );
+      }
+      const company = await companyRepository.findBySlug(slug);
+      if (!company) throw new Error("Development company slug does not exist");
+      const source = await manageGreenhouseDevelopmentSource(
+        mode,
+        company,
+        process.env.GREENHOUSE_BOARD_TOKEN,
+      );
+      if (!source) throw new Error("Development source disappeared");
+      console.info(
+        JSON.stringify({
+          sourceId: source.id,
+          companyId: source.companyId,
+          enabled: source.isEnabled,
+          status: source.status,
+          nextCollectionAt: source.nextCollectionAt,
+          lastCheckedAt: source.lastCheckedAt,
+          lastSuccessfulAt: source.lastSuccessfulAt,
+          consecutiveFailures: source.consecutiveFailures,
+        }),
+      );
+      return;
+    }
     const company = await seedDevelopmentCompany();
     await seedDevelopmentSource(company);
     console.info("CareerPing development fixtures are ready; the source remains disabled.");
@@ -35,8 +69,17 @@ export async function runDevelopmentSeeds(): Promise<void> {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runDevelopmentSeeds().catch((error: unknown) => {
-    console.error(sanitizeError(error));
+  runDevelopmentSeeds(process.argv[2]).catch((error: unknown) => {
+    if (process.argv[2]?.endsWith("-greenhouse")) {
+      const message =
+        error instanceof Error &&
+        /^(Set GREENHOUSE|Explicit development|Development company|Development Greenhouse|Development source|Unsupported development|DEV_MONGODB_URI|Seed command)/.test(
+          error.message,
+        )
+          ? error.message
+          : "Development Greenhouse command failed";
+      console.error(message);
+    } else console.error(sanitizeError(error));
     process.exitCode = 1;
   });
 }

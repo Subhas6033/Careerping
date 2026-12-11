@@ -17,8 +17,14 @@ export const collectionPayloadSchema = z.strictObject({
   scheduledAt: timestamp,
 });
 
-export const MAX_SNAPSHOT_JOBS = 500;
-export const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+export const MAX_SNAPSHOT_JOBS = 2500;
+export const MAX_SNAPSHOT_BYTES = 24 * 1024 * 1024;
+export const MAX_SNAPSHOT_CHUNK_JOBS = 128;
+export const MAX_SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
+export const MAX_PROCESSING_PAYLOAD_BYTES = 192 * 1024;
+export const DEFAULT_GREENHOUSE_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MAX_GREENHOUSE_RESPONSE_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_GREENHOUSE_MAX_JOBS = 1500;
 
 export const processingPayloadSchema = z
   .strictObject({
@@ -37,7 +43,8 @@ export const processingPayloadSchema = z
     "Job source and observation timestamp must match the envelope",
   )
   .refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).length <= 192 * 1024,
+    (value) =>
+      new TextEncoder().encode(JSON.stringify(value)).length <= MAX_PROCESSING_PAYLOAD_BYTES,
     "Processing payload exceeds its byte limit",
   );
 

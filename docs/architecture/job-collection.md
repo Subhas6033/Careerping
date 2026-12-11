@@ -1,12 +1,13 @@
 # Job collection
 
-Phase 2 implements scheduling, queue transport, worker orchestration and normalized job persistence. The production collector registry is empty. The first authorized Greenhouse adapter is a separate milestone.
+The Greenhouse adapter uses the existing scheduler, collection and processing workers, durable manifests, and transactional receipts. Greenhouse is the sole registered production provider. Sources and worker roles require explicit enablement.
 
 ```mermaid
 flowchart LR
     S[Bounded scheduler] -->|Reserve or reconcile window| DB[(MongoDB sources and run logs)]
     S -->|Deterministic run ID| CQ[Redis job-collection]
-    CQ --> CW[Collection worker and provider registry]
+    CQ --> CW[Collection worker and Greenhouse registry]
+    CW -->|Authorized fixed HTTPS endpoint| GH[Greenhouse Job Board API]
     CW -->|Commit bounded manifest| DB
     CW --> PQ[Redis job-processing]
     S -->|Replay pending manifest entries| PQ
@@ -40,15 +41,15 @@ BullMQ applies a configurable attempt count and exponential backoff. Completed a
 ## Scheduling and crash recovery
 
 - A bounded, ordered MongoDB query selects enabled due sources and windows awaiting recovery. MongoDB conditionally reserves each source's due timestamp and stores a single active window with majority acknowledgment. Concurrent schedulers may observe the same candidate but only one wins the conditional reservation for that review.
-- The active window stores its own review time, independent of the source's `nextCollectionAt`. Each successful reservation advances review by 30 seconds. Once the run reaches a terminal state, the current source polling interval is measured from finalization. Missed intervals are coalesced into one run.
+- The active window stores its own review time, independent of the source's `nextCollectionAt`. Each successful reservation advances review by the scheduler tick interval, capped at 30 seconds. Once the run reaches a terminal state, the current source polling interval is measured from finalization. Missed intervals are coalesced into one run.
 - The reservation survives a crash before Redis enqueue. The scheduler retries the same deterministic ID when its queue job is missing. Retention can remove IDs, so durable source and run checks fence delayed replays. Historical terminal runs are released without applying health a second time if an operator rewinds a source to a previously used timestamp.
-- A collection worker stores a validated manifest before enqueueing processing work. It dispatches the first 32 pending entries. Each scheduler review can dispatch up to 32 more pending entries and repair an interrupted dispatch. Reconciliation can recover queue entries lost before a processing receipt committed.
+- A collection worker seals the manifest before enqueueing up to 32 pending entries. Each scheduler review examines up to 128 pending entries and at most 4 MiB of normalized bodies per run, skipping queue jobs already waiting, active, or delayed. Reconciliation repairs jobs missing from Redis without requesting a sealed snapshot again.
 - A reserved window has no execution deadline until a worker starts it, so a prolonged enqueue outage preserves the original window. Once started, the deadline continues to apply when Redis is unavailable. Expired or disabled windows are reconciled into terminal state. A running adapter's cooperative cancellation and execution lease prevent stale attempts from publishing. A process unable to communicate with MongoDB recovers through the next review after service returns.
 - MongoDB must support transactions through a replica set or sharded deployment. MongoDB and Redis are separate systems, and BullMQ delivery is at least once. A transactional event outbox remains future work.
 
 ## Processing, snapshot and health semantics
 
-Each manifest accepts at most 500 distinct external IDs and 4 MiB of normalized job JSON. A processing payload contains one observation and has a 192 KiB serialized limit. The processing worker verifies the source, run, manifest slot, normalized observation and timestamp before calling `JobRepository`. The job upsert, counter increment and receipt commit in one MongoDB transaction. Replays cannot increment counters again. The existing repository preserves discovery timestamps, deduplicates by source and external ID, and preserves monotonic `lastSeenAt`. Outcomes are inserted, updated, unchanged and stale.
+Each manifest accepts at most 2,500 distinct external IDs and 24 MiB of UTF-8 normalized job JSON. A processing payload contains one observation and has a 192 KiB serialized limit. The processing worker verifies the source, run, manifest slot, normalized observation and timestamp before calling `JobRepository`. The job upsert, counter increment and receipt commit in one MongoDB transaction. Replays cannot increment counters again. The existing repository preserves discovery timestamps, deduplicates by source and external ID, and preserves monotonic `lastSeenAt`. Outcomes are inserted, updated, unchanged and stale.
 
 | Snapshot outcome | Finalization |
 | --- | --- |
@@ -66,8 +67,55 @@ Finalization transactionally seals the run, updates source health only for a new
 
 Scheduler, collection and processing roles have separate enablement flags and can run in one process or independently. Active roles wait for MongoDB, indexes and Redis before consuming. Shutdown stops scheduling, drains active workers, closes queue and event resources, then disconnects Redis and MongoDB. On timeout, the process exits so a replacement can recover stalled jobs. Applications should allow at least the configured drain time before sending a hard kill.
 
-Run the scheduler whenever live workers are enabled, and use the same retry policy for all roles. It is needed for dispatch beyond the initial batch, repair and terminal failure reconciliation. Set accurate clocks on worker and scheduler hosts for lease deadlines and observation ordering. Full snapshots above the bounded manifest limit need staged manifests before expanding provider coverage.
+Run the scheduler whenever live workers are enabled, and use the same retry policy for all roles. It is needed for dispatch beyond the initial batch, repair and terminal failure reconciliation. Set accurate clocks on worker and scheduler hosts for lease deadlines and observation ordering. Boards above the total manifest ceiling fail explicitly.
 
 Integration tests use `TEST_REDIS_URL` with unique BullMQ key prefixes and `TEST_MONGODB_URI` with unique database names derived from a dedicated test URI. Cleanup targets only those resources. Tests skip a service's integration cases when its explicit test URI is absent. Turbo forwards the two variables and disables test task caching.
 
-Future adapters should resolve resources through an authorized transport that applies provider-specific endpoint allowlists, DNS and IP validation, restricted redirects, request deadlines, response limits, and credential isolation. Phase 2 includes no outbound collection transport or adapters.
+## Greenhouse API and authorization
+
+Use only a board your organization is authorized to collect from. Confirm that the board owner and applicable terms permit the intended storage, use, and redistribution. The Job Board API exposes published posts through a public GET. Public access alone does not grant a redistribution license. [Official Greenhouse Job Board API](https://docs.greenhouse.io/job-board.html#list-jobs)
+
+The collector requests `GET https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs?content=true`. The source's `externalKey` is the board URL token. CareerPing accepts one 1–100 character ASCII slug with letters, digits, underscores or hyphens, starting with a letter or digit. An optional `boardIdentifier` must match. The official guide identifies the token as a board URL segment and does not specify a comprehensive character grammar. Custom endpoint URLs, custom resource paths, Harvest credentials, application submission, and JSONP are outside this integration. The list endpoint documents the full list and `meta.total`. It specifies no pagination parameters or fixed public rate quota. [Greenhouse authentication and jobs](https://docs.greenhouse.io/job-board.html#authentication)
+
+The transport uses Node HTTPS with an exact hostname allowlist, default HTTPS port, no credentials, no redirects, and TLS verification with the original hostname. It resolves A and AAAA, rejects the request if any answer is outside the public-address policy, and supplies the selected address through the socket's lookup function. This preserves TLS SNI and hostname verification and avoids a second DNS lookup or proxy-selected address. The policy rejects private, local, metadata, reserved, multicast, scoped and IPv4-mapped IPv6 addresses. The request uses one validated IP per attempt, with a new validated resolution on a later attempt. [Node HTTPS](https://nodejs.org/api/https.html) · [IANA IPv4 special-purpose addresses](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) · [IANA IPv6 special-purpose addresses](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml)
+
+HTTP 200 must contain complete UTF-8 JSON with `application/json` content type. The transport requests identity encoding and rejects compressed responses, so the byte ceiling applies directly to accepted decoded bodies. The deadline includes rate-limit waiting, DNS, connection, and body transfer. Provider concurrency and start-rate limits apply per worker process. Coordinate replicas to stay within the board owner's approved request budget. HTTP 404, malformed data, policy violations and oversized responses are permanent for the run. HTTP 429, 408, 5xx, temporary network errors, and timeouts can retry through BullMQ. An applicable `Retry-After` on 429 or 503 sets the next eligible retry or next source poll if it outlasts the collection window. A 24-day upper bound keeps very large headers within supported timer ranges.
+
+## Greenhouse field mapping
+
+| Greenhouse field | CareerPing destination |
+| --- | --- |
+| Post `id` | Decimal-string `externalId`; unsafe JSON integers are rejected |
+| Configured company and source | `companyId`, `sourceId` |
+| `title`, `content` | Title and inert plain-text description; script and active markup are removed |
+| `location.name` | Location label |
+| `departments` | Lowest numeric department ID wins for the single department field; ID is retained |
+| `offices` | Sorted office IDs, names, and optional locations in safe metadata |
+| `requisition_id` | Safe requisition metadata |
+| `absolute_url` | Job URL and canonical URL; keep identity query parameters such as `gh_jid`. A hosted HTTPS Greenhouse URL ending in the matching post ID also becomes the application URL |
+| `updated_at` | Monotonic `providerUpdatedAt`, independent of publication and excluded from the content hash |
+| `first_published`, when provided | Publication time; the list endpoint does not guarantee this field |
+| Successful response time | `observedAt`, used by persistence for discovery and last-seen timestamps |
+
+The collector ignores raw custom metadata and does not infer salary, currency, work mode, employment type, experience, education, graduation eligibility, skills, or country. The existing repository hashes normalized job content. Render stored descriptions as text.
+
+Greenhouse prospect posts have a null `internal_job_id` and are excluded after validation. A validated list with matching totals can be complete, including an empty list. A smaller valid list than the provider total is partial. Duplicate IDs, invalid records, contradictory counts, and boards beyond the configured raw record ceiling fail the run. The default Greenhouse raw-record limit is 1,500 and can be configured up to the 2,500-observation manifest ceiling. The manifest and processing payload apply separate byte limits. No records are silently truncated to fit. Automatic job expiration remains deferred.
+
+
+## Chunk staging, sealing, and compatibility
+
+The collection service validates the full normalized snapshot, including source identity, timestamps, and duplicate external IDs across the board. The repository writes immutable chunks with majority acknowledgment under the execution token. A chunk can contain at most 128 observations and 1 MiB of encoded job strings. Its indexed identity is the source, run, generation, and sequence. It also records the starting global index, count, encoded byte total, creation time, and SHA-256 digest.
+
+Sealing compares the expected descriptors to the stored majority-visible descriptors and conditionally publishes the manifest on the run using the still-current lease. No processing job becomes dispatchable before this update. A stale attempt cannot seal an old generation. A crash that interrupts staging can leave isolated chunks until their two-hour TTL, and the retry can stage a new generation. A crash after sealing resumes dispatch from the sealed generation. Terminal runs delete their sealed generation after the finalization transaction commits. A process crash or cleanup error falls back to TTL, which exceeds the 30-minute execution window. Permanent run counters and outcomes remain on SourceLog. [MongoDB TTL indexes](https://www.mongodb.com/docs/manual/core/index-ttl/)
+
+Each processing attempt looks up the global index in the sealed manifest and reads its durable observation from MongoDB. The per-observation receipt, outcome counter, and job update commit together. Receipt updates serialize on the run document, so very high processing concurrency for one board can cause transaction retries. The finalization predicate verifies both the receipt set and the total committed outcomes. This phase leaves automatic job expiration disabled. [Mongoose transactions](https://mongoosejs.com/docs/transactions.html)
+
+Existing inline manifests and queued version-1 payloads remain readable. New runs use chunks without requiring a backfill. Stop older scheduler and worker processes before starting chunk-writing workers because older binaries only understand inline jobs and processing indexes below 500. Before rolling back to those binaries, drain chunked runs with the current workers or let them reach terminal state. Initialize and verify the new chunk indexes before admitting collection traffic.
+
+## Response and worker memory bounds
+
+Greenhouse defaults to 16 MiB per HTTP response with a hard 32 MiB ceiling. Actual received bytes are counted even when the response omits or misstates its content length. JSON is limited to 64 nested containers and 500,000 structural tokens before parsing. The transport preserves the existing identity-encoding, TLS, DNS pinning, and redirect policies. The provider endpoint still uses the documented full-list response.
+
+Responses are buffered because the provider returns one JSON document. For a response limit R, geometric buffer growth can allocate under 3R in raw buffers per attempt before garbage collection. Decoded text and parsed strings can together add up to roughly 4R in two-byte string storage. This is a budgeting estimate for payload data. Parsed objects, the per-description HTML parser, normalized objects, MongoDB and Redis clients, and garbage collector behavior add memory overhead. Each staged run can also hold up to 24 MiB of serialized UTF-8 job data, which can occupy up to roughly 48 MiB as JavaScript strings. BSON writes and scheduler reads are chunked, and Redis messages retain their 192 KiB per-job limit.
+
+Budget network parsing for up to the lower of collection and provider concurrency per process, and staged snapshots for up to collection concurrency. The defaults are both two. Multiply by the number of processes and profile with representative boards before increasing limits or concurrency. There is no measured RSS envelope for large live boards in this phase.

@@ -63,3 +63,6 @@ export const sourceUpdateSchema = z
     providerConfig: safeProviderConfigSchema.optional(),
   })
   .strict();
+
+/** CareerPing accepts a single ASCII URL slug for a Greenhouse board. */
+export const greenhouseBoardTokenSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/);

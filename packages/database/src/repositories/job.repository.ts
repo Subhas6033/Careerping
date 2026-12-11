@@ -58,10 +58,17 @@ const CONTENT_FIELDS = [
   "sourceMetadata",
 ] as const;
 
+export class InactiveCollectionWindowError extends Error {
+  constructor() {
+    super("inactive_collection_window");
+  }
+}
+
 export const jobRepository = {
   async upsertDiscoveredJob(
     input: DiscoveredJobInput,
     session?: ClientSession,
+    collectionScheduledAt?: Date,
   ): Promise<JobObservation> {
     const value = discoveredJobSchema.parse(input);
     const companyId = parseObjectId(value.companyId, "companyId");
@@ -70,19 +77,28 @@ export const jobRepository = {
     const observedAt = value.observedAt ? new Date(value.observedAt) : new Date();
     if (!Number.isFinite(observedAt.getTime()))
       throw new TypeError("observedAt must be a valid date");
-    const companyQuery = Company.exists({ _id: companyId }).session(session ?? null);
-    const sourceQuery = Source.findById(sourceId)
-      .select({ companyId: 1 })
-      .session(session ?? null)
-      .lean();
-    // The MongoDB driver does not support parallel operations in a transaction.
-    const [companyExists, source] = session
-      ? [await companyQuery, await sourceQuery]
-      : await Promise.all([companyQuery, sourceQuery]);
-    if (!companyExists) throw new TypeError("Job company does not exist");
-    if (!source || !source.companyId.equals(companyId))
-      throw new TypeError("Job source does not belong to the supplied company");
+    if (collectionScheduledAt) {
+      if (!session?.inTransaction()) throw new TypeError("A collection job requires a transaction");
+      await validateCollectionJobSource(sourceId, companyId, collectionScheduledAt, session);
+    } else {
+      const companyQuery = Company.exists({ _id: companyId }).session(session ?? null);
+      const sourceQuery = Source.findById(sourceId)
+        .select("companyId")
+        .session(session ?? null)
+        .lean();
+      // Parallel MongoDB commands are supported only outside a transaction.
+      const [companyExists, source] = session
+        ? [await companyQuery, await sourceQuery]
+        : await Promise.all([companyQuery, sourceQuery]);
+      if (!companyExists) throw new TypeError("Job company does not exist");
+      if (!source || !source.companyId.equals(companyId))
+        throw new TypeError("Job source does not belong to the supplied company");
+    }
 
+    const latestDates = {
+      lastSeenAt: observedAt,
+      ...(value.providerUpdatedAt ? { providerUpdatedAt: new Date(value.providerUpdatedAt) } : {}),
+    };
     const identity = { sourceId, externalId };
     const mutable = toMutableFields(value);
     const canonicalUrl = value.canonicalUrl ? canonicalizeUrl(value.canonicalUrl) : undefined;
@@ -108,7 +124,7 @@ export const jobRepository = {
         }
         if (existing.status === JobStatus.CLOSED) return { outcome: "stale", job: current };
         const reopening = existing.status === JobStatus.EXPIRED;
-        const update = await Job.updateOne(
+        const updated = await Job.findOneAndUpdate(
           {
             _id: existing._id,
             lastSeenAt: { $lt: observedAt },
@@ -120,26 +136,21 @@ export const jobRepository = {
               ...(reopening ? { status: JobStatus.ACTIVE } : {}),
               ...(!sameContent && incomingHash ? { contentHash: incomingHash } : {}),
             },
-            $max: { lastSeenAt: observedAt },
+            $max: latestDates,
             ...(reopening ? { $unset: { expiredAt: 1 } } : {}),
           },
-          { runValidators: true, session },
+          { runValidators: true, session, returnDocument: "after", lean: true },
         );
-        if (update.modifiedCount === 1) {
-          const job = await Job.findById(existing._id)
-            .session(session ?? null)
-            .lean();
-          if (job)
-            return {
-              outcome: sameContent && !reopening ? "unchanged" : "updated",
-              job: toJobDto(job),
-            };
-        }
+        if (updated)
+          return {
+            outcome: sameContent && !reopening ? "unchanged" : "updated",
+            job: toJobDto(updated),
+          };
         continue;
       }
 
       try {
-        const update = await Job.updateOne(
+        const update = await Job.findOneAndUpdate(
           {
             ...identity,
             $or: [{ lastSeenAt: { $lt: observedAt } }, { lastSeenAt: { $exists: false } }],
@@ -158,18 +169,22 @@ export const jobRepository = {
               discoveredAt: observedAt,
               firstSeenAt: observedAt,
             },
-            $max: { lastSeenAt: observedAt },
+            $max: latestDates,
             $unset: { expiredAt: 1 },
           },
-          { upsert: true, runValidators: true, session },
+          {
+            upsert: true,
+            runValidators: true,
+            session,
+            returnDocument: "after",
+            lean: true,
+            includeResultMetadata: true,
+          },
         );
-        const saved = await Job.findOne(identity)
-          .session(session ?? null)
-          .lean();
-        if (!saved) throw new Error("Job upsert completed without a readable document");
+        if (!update.value) throw new Error("Job upsert completed without a readable document");
         return {
-          outcome: update.upsertedCount === 1 ? "inserted" : "updated",
-          job: toJobDto(saved),
+          outcome: update.lastErrorObject?.upserted ? "inserted" : "updated",
+          job: toJobDto(update.value),
         };
       } catch (error) {
         if (session || !isDuplicateKeyError(error)) throw error;
@@ -313,8 +328,53 @@ export const jobRepository = {
   },
 };
 
+async function validateCollectionJobSource(
+  sourceId: Types.ObjectId,
+  companyId: Types.ObjectId,
+  scheduledAt: Date,
+  session: ClientSession,
+) {
+  // Read the window and its indexed company identity in the same server round trip.
+  const [source] = await Source.aggregate<{
+    companyId: Types.ObjectId;
+    isEnabled: boolean;
+    collectionWindow?: { scheduledAt: Date; deadline?: Date };
+    companyExists: boolean;
+  }>([
+    { $match: { _id: sourceId } },
+    {
+      $lookup: {
+        from: Company.collection.name,
+        localField: "companyId",
+        foreignField: "_id",
+        as: "owner",
+      },
+    },
+    {
+      $project: {
+        companyId: 1,
+        isEnabled: 1,
+        collectionWindow: 1,
+        companyExists: { $gt: [{ $size: "$owner" }, 0] },
+      },
+    },
+  ]).session(session);
+
+  if (
+    !source?.isEnabled ||
+    source.collectionWindow?.scheduledAt.getTime() !== scheduledAt.getTime() ||
+    !source.collectionWindow.deadline ||
+    source.collectionWindow.deadline <= new Date()
+  ) {
+    throw new InactiveCollectionWindowError();
+  }
+  if (!source.companyId.equals(companyId))
+    throw new TypeError("Job source does not belong to the supplied company");
+  if (!source.companyExists) throw new TypeError("Job company does not exist");
+}
+
 const PUBLIC_JOB_PROJECTION =
-  "companyId sourceId externalId title description department category location country workMode employmentType experience skills education graduationEligibility salary currency jobUrl canonicalUrl applyUrl contentHash publishedAt discoveredAt firstSeenAt lastSeenAt expiredAt status sourceMetadata createdAt updatedAt";
+  "companyId sourceId externalId title description department category location country workMode employmentType experience skills education graduationEligibility salary currency jobUrl canonicalUrl applyUrl contentHash publishedAt providerUpdatedAt discoveredAt firstSeenAt lastSeenAt expiredAt status sourceMetadata createdAt updatedAt";
 
 function toMutableFields(
   value: ReturnType<typeof discoveredJobSchema.parse>,
@@ -422,6 +482,9 @@ function toJobDto(record: JobRecord & { _id: Types.ObjectId }): JobDto {
     ...(record.canonicalUrl ? { canonicalUrl: record.canonicalUrl } : {}),
     ...(record.applyUrl ? { applyUrl: record.applyUrl } : {}),
     ...(record.contentHash ? { contentHash: record.contentHash } : {}),
+    ...(record.providerUpdatedAt
+      ? { providerUpdatedAt: record.providerUpdatedAt.toISOString() }
+      : {}),
     ...(record.publishedAt ? { publishedAt: record.publishedAt.toISOString() } : {}),
     discoveredAt: record.discoveredAt.toISOString(),
     firstSeenAt: record.firstSeenAt.toISOString(),

@@ -17,6 +17,8 @@ These named indexes are declared by the Mongoose models and are aligned to repos
 | sourceLogs | `{ sourceId: 1, runId: 1 }` unique                     | Idempotent run identity.                                                      |
 | sourceLogs | `{ sourceId: 1, startedAt: -1 }`                       | Source run history and latest snapshot lookup.                                |
 | sourceLogs | `{ status: 1, startedAt: -1 }`                         | Operational run-state monitoring.                                             |
+| snapshotChunks | sourceId, runId, generation, sequence | Unique staged chunk identity. |
+| snapshotChunks | expiresAt | TTL cleanup of abandoned and terminal snapshot bodies. |
 
 `initializeCoreIndexes()` calls Mongoose `createIndexes()` for the four core models. It creates declared indexes and never drops them. `verifyCoreIndexes()` reports missing named indexes. Neither is run automatically by the API or worker. Apply them through a reviewed deployment migration before ingestion traffic. Existing duplicate data can prevent unique-index creation; audit and resolve it first. Mongoose's `unique` option is an index declaration, not document validation.
 

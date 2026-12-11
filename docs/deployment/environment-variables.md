@@ -49,3 +49,25 @@ Worker settings are read by `@careerping/workers` and documented in `apps/worker
 | `WORKER_SHUTDOWN_TIMEOUT_MS` | `60000` | Total signal handling and shutdown budget. |
 | `TEST_REDIS_URL` | Unset | Opt into Redis integration tests. |
 | `TEST_MONGODB_URI` | Unset | Opt into MongoDB integration tests. Use a dedicated database name starting with `careerping_test`. |
+
+## Greenhouse limits and development commands
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GREENHOUSE_REQUEST_TIMEOUT_MS` | `12000` | End-to-end attempt deadline including admission, DNS and response transfer |
+| `GREENHOUSE_MAX_RESPONSE_BYTES` | `16777216` | Maximum identity-encoded response bytes, hard ceiling 32 MiB |
+| `GREENHOUSE_PROVIDER_CONCURRENCY` | `2` | Per-process provider attempt slots, including rate-limit waiters |
+| `GREENHOUSE_REQUESTS_PER_MINUTE` | `12` | Per-process request starts, evenly spaced |
+| `GREENHOUSE_MAX_JOBS` | `1500` | Raw board record limit, hard ceiling 2,500 |
+| `DEV_MONGODB_URI` | Unset | Dedicated development MongoDB for source commands and live smoke isolation |
+| `GREENHOUSE_BOARD_TOKEN` | Unset | Operator-supplied board URL token for source commands and smoke |
+| `GREENHOUSE_COMPANY_SLUG` | Unset | Explicit development company identity |
+| `GREENHOUSE_BOARD_AUTHORIZED` | Unset | Set to `true` for development registration and enablement |
+| `GREENHOUSE_LIVE_SMOKE_AUTHORIZED` | Unset | Set to `true` only with explicit authorization for live requests |
+| `GREENHOUSE_COMPANY_NAME` | Unset | Explicit company name for the isolated live smoke |
+| `GREENHOUSE_SMOKE_REDIS_URL` | Unset | Private Redis URL for the isolated live smoke |
+
+| GREENHOUSE_SMOKE_MAX_JOBS | 1500 | Optional live smoke raw-record cap, range 1–2,500 |
+| GREENHOUSE_SMOKE_MAX_RESPONSE_BYTES | 16777216 | Optional live smoke response ceiling, range 1 KiB–32 MiB |
+| GREENHOUSE_SMOKE_POLL_SECONDS | 120 | Minimum delay after the first run, range 60–300 seconds within the authorized budget |
+| GREENHOUSE_SMOKE_RUN_TIMEOUT_MS | 600000 | Per-run collection and processing budget, range 120,000–600,000 ms, measured from the due time after waiting for the source poll |

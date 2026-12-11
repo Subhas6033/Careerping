@@ -1,6 +1,6 @@
 # ADR: Collector adapters
 
-**Status:** Accepted architectural direction; implementation may be pending.
+**Status:** Accepted and implemented for Greenhouse.
 
 ## Context
 
@@ -8,7 +8,7 @@ Providers expose different job schemas and rate limits.
 
 ## Decision
 
-Use common collector interfaces, provider adapters, registry/factory and normalization boundaries. Start with Greenhouse.
+Use the common collector contract, production registry, provider-specific schemas, and a separate normalization boundary. Greenhouse builds a documented Job Board URL from its authorized source token and fetches it through a hostname-allowlisted HTTPS transport with pinned, validated DNS answers.
 
 ## Consequences
 
