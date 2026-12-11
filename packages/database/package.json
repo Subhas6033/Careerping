@@ -17,9 +17,11 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src"
+    "lint": "eslint src",
+    "seed:dev": "pnpm run build && node dist/seeds/index.js"
   },
   "dependencies": {
+    "@careerping/shared": "workspace:^",
     "mongoose": "^9.13.4"
   },
   "devDependencies": {

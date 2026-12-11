@@ -1,20 +1,23 @@
-# Database indexes
+# Core database indexes
 
-**Status:** Proposed indexes; confirm with real queries and `explain` before deployment.
+These named indexes are declared by the Mongoose models and are aligned to repository queries. Compound field order follows equality predicates first, then range/sort fields.
 
-| Collection | Keys | Purpose |
-| --- | --- | --- |
-| companies | slug (unique) | canonical company identity |
-| sources | provider + boardKey (unique, if provider board identity is global) | source identity |
-| sources | active + nextPollAt | scheduler selection |
-| jobs | sourceId + externalJobId (unique) | atomic ingestion deduplication |
-| jobs | status + firstSeenAt desc + _id desc | stable recent-feed pagination |
-| jobs | companyId + status + firstSeenAt desc | company feed |
-| sourceLogs | runId (unique) | execution identity |
-| sourceLogs | sourceId + startedAt desc | health history |
-| preferences | userId (unique) | one preference document per user |
-| jobMatches | userId + jobId (unique) | idempotent match |
-| savedJobs | userId + jobId (unique) | duplicate prevention |
-| notificationDeliveries | deliveryKey (unique) | delivery intent deduplication |
+| Collection | Keys                                                   | Purpose                                                                       |
+| ---------- | ------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| companies  | `{ slug: 1 }` unique                                   | Atomic company upsert identity.                                               |
+| companies  | `{ isActive: 1, name: 1, _id: 1 }`                     | Active company browsing with deterministic tie ordering.                      |
+| sources    | `{ companyId: 1, provider: 1, externalKey: 1 }` unique | Source identity and race-safe upsert.                                         |
+| sources    | `{ isEnabled: 1, nextCollectionAt: 1, _id: 1 }`        | Enabled due-source selection ordered by schedule.                             |
+| sources    | `{ status: 1, lastCheckedAt: -1 }`                     | Source health/history queries.                                                |
+| jobs       | `{ sourceId: 1, externalId: 1 }` unique                | Collection identity; required for concurrent de-duplication.                  |
+| jobs       | `{ status: 1, discoveredAt: -1, _id: -1 }`             | Stable recent-feed cursor pagination.                                         |
+| jobs       | `{ companyId: 1, status: 1, discoveredAt: -1 }`        | Company job feed.                                                             |
+| jobs       | `{ sourceId: 1, status: 1, lastSeenAt: -1 }`           | Source reconciliation and status queries.                                     |
+| jobs       | `{ companyId: 1, canonicalUrl: 1 }`                    | Candidate lookup for human/service-reviewed cross-source duplicate detection. |
+| sourceLogs | `{ sourceId: 1, runId: 1 }` unique                     | Idempotent run identity.                                                      |
+| sourceLogs | `{ sourceId: 1, startedAt: -1 }`                       | Source run history and latest snapshot lookup.                                |
+| sourceLogs | `{ status: 1, startedAt: -1 }`                         | Operational run-state monitoring.                                             |
 
-A unique index is required for concurrent upsert correctness; handle duplicate-key races by reading/updating the winning document. Mongoose `unique` is not a validator. Create indexes before accepting ingestion traffic and migrate existing duplicates before adding constraints. Use TTL indexes only for explicitly disposable data, such as expired tokens or retained logs; TTL deletion is asynchronous. Avoid unnecessary indexes and use stable cursor pagination for large feeds.
+`initializeCoreIndexes()` calls Mongoose `createIndexes()` for the four core models. It creates declared indexes and never drops them. `verifyCoreIndexes()` reports missing named indexes. Neither is run automatically by the API or worker. Apply them through a reviewed deployment migration before ingestion traffic. Existing duplicate data can prevent unique-index creation; audit and resolve it first. Mongoose's `unique` option is an index declaration, not document validation.
+
+No TTL index is declared. Define a retention policy and review its operational effect before deleting source logs. Verify actual query plans with Atlas `explain()` before adding further indexes; indexes increase write and storage costs.

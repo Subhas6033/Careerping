@@ -2,26 +2,38 @@ import { z } from "zod";
 import { databaseSchema } from "./database.schema.js";
 import { redisSchema } from "./redis.schema.js";
 
-export const workerSchema = z.object({
-  NODE_ENV: z
-    .enum(["development", "test", "production"])
-    .default("development"),
+const enabled = z
+  .enum(["true", "false"])
+  .default("false")
+  .transform((value) => value === "true");
+const integer = (min: number, max: number, fallback: number) =>
+  z.coerce.number().int().min(min).max(max).default(fallback);
 
-  COLLECTION_CONCURRENCY: z.coerce.number().int().positive().default(5),
+export const workerSchema = z
+  .object({
+    NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 
-  PROCESSING_CONCURRENCY: z.coerce.number().int().positive().default(10),
+    COLLECTION_SCHEDULER_ENABLED: enabled,
+    COLLECTION_WORKER_ENABLED: enabled,
+    PROCESSING_WORKER_ENABLED: enabled,
+    COLLECTION_SCHEDULER_INTERVAL_MS: integer(1000, 60_000, 5_000),
+    COLLECTION_SCHEDULER_BATCH_SIZE: integer(1, 50, 10),
+    COLLECTION_CONCURRENCY: integer(1, 32, 2),
+    PROCESSING_CONCURRENCY: integer(1, 64, 4),
+    COLLECTION_MAX_RETRIES: integer(1, 6, 3),
+    PROCESSING_MAX_RETRIES: integer(1, 6, 4),
+    QUEUE_RETRY_BACKOFF_MS: integer(500, 15_000, 3_000),
+    QUEUE_RETENTION_COUNT: integer(100, 100_000, 5000),
+    QUEUE_RETENTION_SECONDS: integer(3600, 604_800, 86_400),
+    WORKER_SHUTDOWN_TIMEOUT_MS: integer(1000, 180_000, 60_000),
 
-  MATCHING_CONCURRENCY: z.coerce.number().int().positive().default(5),
+    MATCHING_CONCURRENCY: z.coerce.number().int().positive().default(5),
 
-  NOTIFICATION_CONCURRENCY: z.coerce.number().int().positive().default(5),
+    NOTIFICATION_CONCURRENCY: z.coerce.number().int().positive().default(5),
 
-  DEFAULT_POLLING_INTERVAL_MS: z.coerce
-    .number()
-    .int()
-    .min(1000)
-    .default(300000),
-})
-.merge(databaseSchema)
-.merge(redisSchema);
+    DEFAULT_POLLING_INTERVAL_MS: z.coerce.number().int().min(1000).default(300000),
+  })
+  .merge(databaseSchema)
+  .merge(redisSchema);
 
 export type WorkerEnv = z.infer<typeof workerSchema>;

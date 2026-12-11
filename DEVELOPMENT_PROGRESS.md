@@ -20,3 +20,11 @@ Baseline: 11 December 2026. Based on supplied terminal logs and developer confir
 Next milestone: one authorized Greenhouse board → worker → MongoDB Atlas → Express jobs API, with repeat polling and concurrency tests proving source-level deduplication.
 
 Update this file after each verified milestone. Record evidence, not estimated percentages.
+
+## Phase 2 collection infrastructure
+
+- Added the MongoDB-backed collection scheduler, versioned BullMQ queues, worker roles and provider registry.
+- Added durable processing receipts and transactional run finalization.
+- Deferred automatic expiration and provider HTTP collection. See [job collection architecture](docs/architecture/job-collection.md).
+- Verified forced workspace lint (12/12 tasks), typecheck (21/21), tests (12/12 tasks, 39 passing Vitest cases), and build (12/12).
+- Exercised the fixture collector through real BullMQ workers and isolated MongoDB transactions. Verified native Node worker startup and SIGINT/SIGTERM shutdown against disposable local services.

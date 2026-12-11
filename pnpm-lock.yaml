@@ -418,6 +418,9 @@ importers:
 
   packages/database:
     dependencies:
+      '@careerping/shared':
+        specifier: workspace:^
+        version: link:../shared
       mongoose:
         specifier: ^9.13.4
         version: 9.13.4(socks@2.8.11)
