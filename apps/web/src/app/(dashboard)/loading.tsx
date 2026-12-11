@@ -1,3 +1,5 @@
+import { DiscoverySkeleton } from "@/features/jobs/components/JobList";
+
 export default function Loading() {
-  return <div>Loading...</div>;
+  return <DiscoverySkeleton label="Loading discovery page" />;
 }

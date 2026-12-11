@@ -20,7 +20,7 @@ Use existing `.env.example` files and actual Zod config as authoritative. The ta
 | Local development | DEV_MONGODB_URI                                                                                   | Dedicated database named `careerping_dev` or `careerping_dev_*`; required by the explicit seed command     | Current for core DB fixtures           |
 | Tests             | TEST_MONGODB_URI                                                                                  | Dedicated database named `careerping_test` or `careerping_test_*`; required for database integration tests | Current for database integration tests |
 
-Keep secrets in server and worker `.env`, never frontend `NEXT_PUBLIC_*`. The web app uses only public API configuration; check its existing variable names before setting them. URL-encode Atlas credentials and keep TLS enabled. Containers on a shared network should use `redis://redis:6379` when the service is named redis; host-based development uses 6380. Validate required settings at startup and redact values from logs.
+Keep secrets in server and worker `.env`, never frontend `NEXT_PUBLIC_*`. Set `NEXT_PUBLIC_API_URL` to the public Express API base including `/api/v1`. Local development defaults to `http://localhost:5000/api/v1`. Next.js embeds this value into the production browser bundle at build time. URL-encode Atlas credentials and keep TLS enabled. Containers on a shared network should use `redis://redis:6379` when the service is named redis; host-based development uses 6380. Validate required settings at startup and redact values from logs.
 
 Verify ignore rules with `git check-ignore .env apps/server/.env apps/workers/.env apps/web/.env.local`. Do not commit secret examples, tokens or database exports.
 

@@ -65,3 +65,11 @@ Update this file after each verified milestone. Record evidence, not estimated p
 - Verified forced lint (12/12 tasks), typecheck (21/21), tests (12/12), and build (12/12). Vitest reported 141 passed, zero failed, and one skipped opt-in live provider test. Integration tests used isolated local MongoDB and Redis.
 - Verified the compiled server with an empty development database, then seeded it twice and confirmed six public jobs and two public companies. Checked health, listings, details, search, filtering, pagination, 400 and 404 responses, and clean SIGTERM shutdown.
 - Deferred frontend integration, publisher tooling, automatic expiration, and production query benchmarking.
+
+## Phase 5 job discovery frontend
+
+- Implemented live job discovery, job details, the company directory, company details with scoped results, and a recent-jobs dashboard. Server Components render the route shells. Browser requests use Axios, shared public Zod contracts and TanStack Query.
+- Added URL-synchronized search, filters, sorting and one-page cursor navigation. Added responsive filter controls, accessible loading and error states, light and dark themes, synthetic fixture labels, and validated outbound application links.
+- Verified the compiled frontend in desktop and mobile Chromium against Express, Redis and a disposable local MongoDB replica set seeded with the existing six public jobs and two public companies. Confirmed that private and expired fixtures were excluded and that stopping Express produced a retryable error state.
+- The workspace Vitest suite passed 149 cases with one opt-in provider smoke test skipped. Six deterministic Playwright scenarios passed in Chromium.
+- Atlas and live provider verification were outside the available runtime configuration. Authentication, personalization, and automatic expiration remain deferred. See the [web development guide](apps/web/README.md).
