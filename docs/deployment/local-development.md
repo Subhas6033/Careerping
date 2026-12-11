@@ -24,6 +24,24 @@ pnpm lint
 pnpm test
 ```
 
+## Core database fixtures and tests
+
+The development seed is explicit and leaves its authorized-provider source disabled. Set the environment variables only in your shell or an ignored local env file, and use a dedicated database name:
+
+```bash
+NODE_ENV=development DEV_MONGODB_URI='mongodb+srv://.../careerping_dev' pnpm --filter @careerping/database seed:dev
+```
+
+No fixture job is created and the seed never runs during API/worker startup. It does not read `MONGODB_URI` and never deletes records.
+
+The server test command always runs unit contract/utility tests. MongoDB integration tests are explicitly reported as skipped if `TEST_MONGODB_URI` is absent. To run them, point it at a dedicated `careerping_test` database (not `careerping`); the suite creates a per-process database name, initializes declared indexes, and drops only that isolated database after the run:
+
+```bash
+TEST_MONGODB_URI='mongodb+srv://.../careerping_test' pnpm --filter @careerping/server test
+```
+
+The suite refuses a URI whose database name is not `careerping_test` or `careerping_test_*`. It never falls back to `MONGODB_URI`. Use Atlas or a local MongoDB replica set because the expiration integration case verifies a multi-document transaction.
+
 To test a clean build, stop dev first:
 
 ```bash

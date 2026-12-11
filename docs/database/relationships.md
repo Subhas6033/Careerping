@@ -1,9 +1,15 @@
-# Database relationships
-
-**Status:** Proposed logical relationships.
+# Core database relationships
 
 ![Relationships](../assets/database.svg)
 
-Company owns many Sources and Jobs; Source owns many Jobs and SourceLogs. User owns one Preference document (initial design), many JobMatches, SavedJobs and Applications. Job participates in many user matches. Notification belongs to a user and job or match; deliveries belong to a notification. References are not automatically enforced by MongoDB: validate ownership and existence in services, and design deletion/deactivation policies explicitly.
+```mermaid
+erDiagram
+  COMPANY ||--o{ SOURCE : configures
+  COMPANY ||--o{ JOB : owns
+  SOURCE ||--o{ JOB : discovers
+  SOURCE ||--o{ SOURCE_LOG : runs
+```
 
-Prefer soft deactivation of companies and sources to destructive cascades. Keep job history according to retention requirements. Define privacy deletion for users, tokens, subscriptions and related personal data. Never run destructive cleanup against Atlas without verifying the database and scope.
+`Source.companyId` and `Job.companyId` reference `Company`; `Job.sourceId` and `SourceLog.sourceId` reference `Source`. The job repository checks that a source belongs to the supplied company before writing. MongoDB does not enforce foreign keys, so direct model writes should remain limited to migrations and tests. Company and source removal is represented by deactivation; no destructive cascade is implemented.
+
+Other user and notification relationships shown in the broader logical database diagram remain future-phase models and are outside this persistence implementation.

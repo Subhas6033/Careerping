@@ -1,0 +1,212 @@
+import { SourceStatus, sourceSchema, type SourceDto, type SourceInput } from "@careerping/shared";
+import { Types } from "mongoose";
+import { Company } from "../models/company.model.js";
+import { Source, type SourceRecord } from "../models/source.model.js";
+import { isDuplicateKeyError } from "../utils/duplicate-key.js";
+import { parseObjectId } from "../utils/object-id.js";
+import { sanitizeError } from "../utils/safe-error.js";
+
+const MAX_DUE_SOURCE_BATCH = 500;
+
+export interface SourceHealthObservation {
+  checkedAt: Date;
+  nextCollectionAt: Date;
+}
+
+export interface DueSource {
+  id: string;
+  companyId: string;
+  provider: SourceRecord["provider"];
+  externalKey: string;
+  endpointUrl?: string;
+  pollingIntervalSeconds: number;
+  providerConfig?: SourceRecord["providerConfig"];
+}
+
+export const sourceRepository = {
+  async create(input: SourceInput): Promise<SourceDto> {
+    const value = sourceSchema.parse(input);
+    const companyId = parseObjectId(value.companyId, "companyId");
+    if (!(await Company.exists({ _id: companyId })))
+      throw new TypeError("Source company does not exist");
+    const source = await Source.create({
+      ...value,
+      companyId,
+      nextCollectionAt: parseDate(value.nextCollectionAt),
+    });
+    return toSourceDto(source);
+  },
+
+  async upsert(input: SourceInput): Promise<SourceDto> {
+    const value = sourceSchema.parse(input);
+    const companyId = parseObjectId(value.companyId, "companyId");
+    if (!(await Company.exists({ _id: companyId })))
+      throw new TypeError("Source company does not exist");
+    const identity = { companyId, provider: value.provider, externalKey: value.externalKey };
+    const set = {
+      endpointUrl: value.endpointUrl,
+      isEnabled: value.isEnabled,
+      pollingIntervalSeconds: value.pollingIntervalSeconds,
+      ...(value.nextCollectionAt ? { nextCollectionAt: parseDate(value.nextCollectionAt) } : {}),
+      ...(value.providerConfig ? { providerConfig: value.providerConfig } : {}),
+    };
+    try {
+      await Source.updateOne(
+        identity,
+        { $set: set, $setOnInsert: { status: SourceStatus.UNKNOWN } },
+        { upsert: true, runValidators: true },
+      );
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error;
+      await Source.updateOne(identity, { $set: set }, { runValidators: true });
+    }
+    const source = await Source.findOne(identity);
+    if (!source) throw new Error("Source upsert completed without a readable document");
+    return toSourceDto(source);
+  },
+
+  async findById(id: string): Promise<SourceDto | null> {
+    const source = await Source.findById(parseObjectId(id));
+    return source ? toSourceDto(source) : null;
+  },
+
+  async listByCompany(companyId: string): Promise<SourceDto[]> {
+    const sources = await Source.find({ companyId: parseObjectId(companyId, "companyId") })
+      .select(
+        "companyId provider externalKey endpointUrl isEnabled status pollingIntervalSeconds nextCollectionAt lastCheckedAt lastSuccessfulAt consecutiveFailures lastError providerConfig createdAt updatedAt",
+      )
+      .sort({ provider: 1, externalKey: 1, _id: 1 })
+      .lean();
+    return sources.map(toSourceDto);
+  },
+
+  async findDueSources(now = new Date(), limit = 100): Promise<DueSource[]> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_DUE_SOURCE_BATCH)
+      throw new RangeError(`limit must be between 1 and ${MAX_DUE_SOURCE_BATCH}`);
+    if (!Number.isFinite(now.getTime())) throw new TypeError("now must be a valid date");
+    const sources = await Source.find({ isEnabled: true, nextCollectionAt: { $lte: now } })
+      .select("companyId provider externalKey endpointUrl pollingIntervalSeconds providerConfig")
+      .sort({ nextCollectionAt: 1, _id: 1 })
+      .limit(limit)
+      .lean();
+    return sources.map((source) => ({
+      id: source._id.toString(),
+      companyId: source.companyId.toString(),
+      provider: source.provider,
+      externalKey: source.externalKey,
+      ...(source.endpointUrl ? { endpointUrl: source.endpointUrl } : {}),
+      pollingIntervalSeconds: source.pollingIntervalSeconds,
+      ...(source.providerConfig ? { providerConfig: source.providerConfig } : {}),
+    }));
+  },
+
+  async recordSuccess(id: string, observation: SourceHealthObservation): Promise<boolean> {
+    validateHealthObservation(observation);
+    const result = await Source.updateOne(
+      healthFilter(id, observation.checkedAt),
+      {
+        $set: {
+          lastCheckedAt: observation.checkedAt,
+          lastSuccessfulAt: observation.checkedAt,
+          nextCollectionAt: observation.nextCollectionAt,
+          consecutiveFailures: 0,
+          status: SourceStatus.HEALTHY,
+        },
+        $unset: { lastError: 1 },
+      },
+      { runValidators: true },
+    );
+    return result.modifiedCount === 1;
+  },
+
+  async recordFailure(
+    id: string,
+    observation: SourceHealthObservation,
+    error: unknown,
+  ): Promise<boolean> {
+    validateHealthObservation(observation);
+    const safeError = sanitizeError(error);
+    const failureCount = { $add: [{ $ifNull: ["$consecutiveFailures", 0] }, 1] };
+    const result = await Source.updateOne(
+      healthFilter(id, observation.checkedAt),
+      [
+        {
+          $set: {
+            lastCheckedAt: { $literal: observation.checkedAt },
+            nextCollectionAt: { $literal: observation.nextCollectionAt },
+            consecutiveFailures: failureCount,
+            status: {
+              $cond: [{ $gte: [failureCount, 5] }, SourceStatus.FAILED, SourceStatus.DEGRADED],
+            },
+            lastError: { $literal: safeError },
+            updatedAt: { $literal: new Date() },
+          },
+        },
+      ],
+      { timestamps: false, updatePipeline: true  },
+    );
+    return result.modifiedCount === 1;
+  },
+
+  async enable(id: string): Promise<SourceDto | null> {
+    const source = await Source.findByIdAndUpdate(
+      parseObjectId(id),
+      { $set: { isEnabled: true } },
+      { new: true },
+    );
+    return source ? toSourceDto(source) : null;
+  },
+
+  async disable(id: string): Promise<SourceDto | null> {
+    const source = await Source.findByIdAndUpdate(
+      parseObjectId(id),
+      { $set: { isEnabled: false } },
+      { new: true },
+    );
+    return source ? toSourceDto(source) : null;
+  },
+};
+
+function healthFilter(id: string, checkedAt: Date) {
+  return {
+    _id: parseObjectId(id),
+    $or: [{ lastCheckedAt: { $lte: checkedAt } }, { lastCheckedAt: { $exists: false } }],
+  };
+}
+
+function validateHealthObservation(value: SourceHealthObservation): void {
+  if (
+    !Number.isFinite(value.checkedAt.getTime()) ||
+    !Number.isFinite(value.nextCollectionAt.getTime())
+  ) {
+    throw new TypeError("Health observation dates must be valid");
+  }
+}
+
+function parseDate(value: string | undefined): Date | undefined {
+  if (value === undefined) return undefined;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) throw new TypeError("Date is invalid");
+  return date;
+}
+
+function toSourceDto(record: SourceRecord & { _id: Types.ObjectId }): SourceDto {
+  return {
+    id: record._id.toString(),
+    companyId: record.companyId.toString(),
+    provider: record.provider,
+    externalKey: record.externalKey,
+    ...(record.endpointUrl ? { endpointUrl: record.endpointUrl } : {}),
+    isEnabled: record.isEnabled,
+    status: record.status,
+    pollingIntervalSeconds: record.pollingIntervalSeconds,
+    consecutiveFailures: record.consecutiveFailures,
+    nextCollectionAt: record.nextCollectionAt.toISOString(),
+    ...(record.lastCheckedAt ? { lastCheckedAt: record.lastCheckedAt.toISOString() } : {}),
+    ...(record.lastSuccessfulAt ? { lastSuccessfulAt: record.lastSuccessfulAt.toISOString() } : {}),
+    ...(record.lastError ? { lastError: record.lastError } : {}),
+    ...(record.providerConfig ? { providerConfig: record.providerConfig } : {}),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
