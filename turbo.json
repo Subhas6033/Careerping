@@ -25,7 +25,12 @@
     "test": {
       "dependsOn": ["^build"],
       "cache": false,
-      "passThroughEnv": ["TEST_MONGODB_URI", "TEST_REDIS_URL"]
+      "passThroughEnv": [
+        "TEST_MONGODB_URI",
+        "TEST_REDIS_URL",
+        "TEST_COLLECTION_TIMEOUT_MS",
+        "TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS"
+      ]
     }
   }
 }

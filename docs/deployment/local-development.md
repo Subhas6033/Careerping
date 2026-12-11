@@ -124,6 +124,17 @@ pnpm exec turbo run build --filter=@careerping/workers
 pnpm --filter @careerping/workers exec vitest run tests/collection.integration.test.ts -t 'recovers lost Redis dispatch and repeats a sealed 727-post Greenhouse run'
 ```
 
-For controlled latency experiments, the direct Vitest command accepts TEST_GREENHOUSE_FIXTURE_CONCURRENCY from 1 to 4 and TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS from 30,000 to 300,000. The fixture and opt-in live smoke print progress approximately every ten seconds and capture it again before timeout cleanup. Redis completed counts only include retained jobs. The dispatched count tracks unique job indexes accepted by Redis in that run. MongoDB receipts provide the durable count. Timings include retries, and receipt and counter updates are measured together because they share one write.
+For local MongoDB, leave `TEST_COLLECTION_TIMEOUT_MS` unset to use 90 seconds per run. For Atlas, export the isolated `TEST_MONGODB_URI` naming a `careerping_test` database and set the larger budget before running the same targeted command or the full suite.
+
+```bash
+export TEST_REDIS_URL=redis://127.0.0.1:6380
+export TEST_COLLECTION_TIMEOUT_MS=600000
+# Supply the isolated Atlas TEST_MONGODB_URI securely before starting tests.
+pnpm exec turbo run build --filter=@careerping/workers
+pnpm --filter @careerping/workers exec vitest run tests/collection.integration.test.ts -t 'recovers lost Redis dispatch and repeats a sealed 727-post Greenhouse run'
+pnpm exec turbo run test --force
+```
+
+The integration deadline is independent of the worker's collection window and the authorized live smoke. The fixture and live smoke capture queue totals and run-specific Redis counts before cleanup. Run-specific scans are bounded and flag truncation. Completed counts are retention-limited. The dispatch counter tracks unique job indexes accepted for the current run, and MongoDB receipts provide the durable processing count. Fixture sources are retired between integration cases so their next polling windows cannot enter a later test's queue. The direct Vitest command also accepts `TEST_GREENHOUSE_FIXTURE_CONCURRENCY` from 1 to 4 for controlled experiments.
 
 The live smoke waits for the approved poll separately from its per-run processing budget. Its default is ten minutes, bounded by the documented configuration and the overall test deadline. This budget accommodates the measured delayed-loopback throughput. It does not establish Atlas performance.

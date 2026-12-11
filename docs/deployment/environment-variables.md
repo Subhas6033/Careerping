@@ -49,6 +49,9 @@ Worker settings are read by `@careerping/workers` and documented in `apps/worker
 | `WORKER_SHUTDOWN_TIMEOUT_MS` | `60000` | Total signal handling and shutdown budget. |
 | `TEST_REDIS_URL` | Unset | Opt into Redis integration tests. |
 | `TEST_MONGODB_URI` | Unset | Opt into MongoDB integration tests. Use a dedicated database name starting with `careerping_test`. |
+| `TEST_COLLECTION_TIMEOUT_MS` | `90000` | Per-run budget for the repeated 727-job fixture. Integer range 30,000–900,000 ms. Set to 600,000 for Atlas. |
+
+The large-board Vitest deadline is twice the configured per-run budget plus 90,000 ms for queue readiness, dispatch recovery, finalization checks, diagnostics, and worker cleanup. MongoDB suite hooks have separate 30-second budgets. `TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS` remains a fallback. `TEST_COLLECTION_TIMEOUT_MS` takes precedence when both are set. Turbo forwards both in strict mode and test caching is disabled. The production 30-minute collection window and the opt-in live smoke budget are separate.
 
 ## Greenhouse limits and development commands
 
