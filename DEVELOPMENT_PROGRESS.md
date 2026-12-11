@@ -51,3 +51,9 @@ Update this file after each verified milestone. Record evidence, not estimated p
 - Processing now serializes transactions per run inside each worker process and eliminates redundant database reads. The smoke logs bounded progress and makes its authorized polling wait separate from its per-run budget.
 - Both 727-job runs passed after the fix with zero transaction callback retries on loopback. The live Atlas timeout remains unverified against Atlas because no isolated Atlas URI was supplied.
 - At the same 60-second checkpoint with injected loopback delay, the final code reached 80 committed receipts versus 56 before, with zero retries versus 42. The isolated undelayed suite passed 110 cases with zero failures and one opt-in live smoke skipped.
+
+## Atlas large-board integration timeout
+
+- The reported Atlas run committed 207 of 727 observations in 90 seconds and continued processing without transaction retries or queue failures. The deterministic fixture now uses a validated per-run budget with a separate overall deadline for two polls and fixture overhead.
+- Queue diagnostics expose both queue-wide and run-scoped counts. Integration fixtures retire their sources between tests because prior test sources can become due again during long Atlas runs and enter a later test's Redis namespace.
+- Verified the targeted fixture with the 600-second override on isolated local services. Both 727-job runs finalized. The full suite passed 119 tests and skipped the opt-in live smoke. No isolated Atlas URI was available for this verification.

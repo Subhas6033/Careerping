@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import mongoose from "mongoose";
 import {
   CollectionError,
@@ -56,13 +56,24 @@ import { scheduleDueCollections } from "../src/schedulers/collection.scheduler.j
 
 const uri = process.env.TEST_MONGODB_URI;
 const redisUrl = process.env.TEST_REDIS_URL;
-const fixtureRunTimeout = z.coerce
-  .number()
-  .int()
-  .min(30_000)
-  .max(300_000)
-  .default(90_000)
-  .parse(process.env.TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS);
+const queueReadyTimeout = 10_000;
+const dispatchRecoveryTimeout = 20_000;
+const fixtureOverhead = queueReadyTimeout + dispatchRecoveryTimeout + 60_000;
+const fixtureTimeoutSchema = z
+  .string()
+  .regex(/^\d+$/)
+  .transform(Number)
+  .pipe(z.number().int().min(30_000).max(900_000))
+  .default(90_000);
+
+function collectionFixtureTimeout(value?: string) {
+  const timeout = fixtureTimeoutSchema.parse(value);
+  return { perRun: timeout, overall: 2 * timeout + fixtureOverhead };
+}
+
+const fixtureTimeout = collectionFixtureTimeout(
+  process.env.TEST_COLLECTION_TIMEOUT_MS ?? process.env.TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS,
+);
 const fixtureConcurrency = z.coerce
   .number()
   .int()
@@ -147,6 +158,21 @@ function first<T>(items: Iterable<T>): T {
   return value.value;
 }
 
+describe("large-board integration timeout configuration", () => {
+  it.each([
+    [undefined, 90_000, 270_000],
+    ["600000", 600_000, 1_290_000],
+    ["900000", 900_000, 1_890_000],
+  ])("budgets two runs and fixture overhead for %s", (value, perRun, overall) => {
+    expect(collectionFixtureTimeout(value)).toEqual({ perRun, overall });
+  });
+
+  it.each(["", "invalid", "-1", "30000.5", "29999", "900001"])(
+    "rejects invalid integration timeout %j",
+    (value) => expect(() => collectionFixtureTimeout(value)).toThrow(),
+  );
+});
+
 describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_URI)", () => {
   beforeAll(async () => {
     if (!uri) throw new Error("TEST_MONGODB_URI is required");
@@ -159,6 +185,14 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
     await initializeCoreIndexes();
   }, 30_000);
 
+  afterEach(async () => {
+    // Scheduler ticks scan the entire database. Retire fixtures before later tests
+    // can enqueue their next polling windows into a fresh Redis namespace.
+    if (mongoose.connection.readyState === 1 && mongoose.connection.name === dbName) {
+      await Source.deleteMany({});
+    }
+  }, 30_000);
+
   afterAll(async () => {
     try {
       if (mongoose.connection.name === dbName && mongoose.connection.readyState === 1) {
@@ -167,7 +201,7 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
     } finally {
       await disconnectDB();
     }
-  });
+  }, 30_000);
 
   it("includes only due enabled sources and reserves a window once across schedulers", async () => {
     const source = await withSource();
@@ -688,6 +722,10 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
           committed: 0,
           dispatched: 0,
           queue: { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 },
+          runQueue: {
+            counts: { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 },
+            truncated: false,
+          },
         });
       });
       await sourceRepository.disable(source.id);
@@ -698,6 +736,7 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
     "recovers lost Redis dispatch and repeats a sealed 727-post Greenhouse run",
     async () => {
       if (!redisUrl) throw new Error("TEST_REDIS_URL is required");
+      expect(await Source.countDocuments()).toBe(0);
       const source = await withSource();
       const posts = Array.from({ length: 727 }, (_, index) => ({
         id: index + 1,
@@ -745,7 +784,7 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
           redisUrl,
           collector,
           async (runNext) => {
-            const first = await runNext(source.id, fixtureRunTimeout);
+            const first = await runNext(source.id, fixtureTimeout.perRun);
             expect(first).toMatchObject({
               status: "succeeded",
               fetchedCount: 727,
@@ -766,7 +805,7 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
               { _id: source.id },
               { $set: { nextCollectionAt: new Date(Date.now() - 1) } },
             );
-            const repeat = await runNext(source.id, fixtureRunTimeout);
+            const repeat = await runNext(source.id, fixtureTimeout.perRun);
             expect(repeat).toMatchObject({
               status: "succeeded",
               fetchedCount: 727,
@@ -791,7 +830,7 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
         persistence.mockRestore();
       }
     },
-    fixtureRunTimeout * 2 + 20_000,
+    fixtureTimeout.overall,
   );
 });
 
@@ -839,6 +878,27 @@ function timingSummary(summary: TimingSummary) {
     averageFinalizationMs: summary.finalizationSamples
       ? Math.round(summary.finalizationMs / summary.finalizationSamples)
       : null,
+  };
+}
+
+const processingQueueStates = ["waiting", "active", "delayed", "failed", "completed"] as const;
+
+async function getRunQueueCounts(queue: ReturnType<typeof createProcessingQueue>, runId: string) {
+  const prefix = processingJobId(runId, 0).slice(0, -1);
+  const states = await Promise.all(
+    processingQueueStates.map(async (state) => {
+      // Read bounded job IDs only. An extra ID signals that a state was truncated.
+      const ids = await queue.getRanges([state], 0, MAX_SNAPSHOT_JOBS);
+      return [
+        state,
+        ids.filter((id) => id.startsWith(prefix)).length,
+        ids.length > MAX_SNAPSHOT_JOBS,
+      ] as const;
+    }),
+  );
+  return {
+    counts: Object.fromEntries(states.map(([state, count]) => [state, count])),
+    truncated: states.some(([, , truncated]) => truncated),
   };
 }
 
@@ -899,7 +959,7 @@ async function withGreenhousePipeline(
         collectionWorker.waitUntilReady(),
         processingWorker.waitUntilReady(),
       ]),
-      10_000,
+      queueReadyTimeout,
     );
     if (loseFirstDispatch) await processingWorker.pause();
     const scheduler = {
@@ -926,21 +986,21 @@ async function withGreenhousePipeline(
       let lastProgress: Awaited<ReturnType<typeof sourceLogRepository.getProcessingProgress>> =
         null;
       let lastQueue: Awaited<ReturnType<typeof processing.getJobCounts>> | undefined;
+      let lastRunQueue: Awaited<ReturnType<typeof getRunQueueCounts>> | undefined;
       let deadline: string | undefined;
       let sampleInFlight = false;
       const capture = async (
         event: "progress" | "terminal" | "timeout" | "dispatch_setup_failed",
       ) => {
-        const [progress, queue, window] = await Promise.allSettled([
+        const [progress, queue, window, runQueue] = await Promise.allSettled([
           withinDeadline(sourceLogRepository.getProcessingProgress(sourceId, runId), 2500),
-          withinDeadline(
-            processing.getJobCounts("waiting", "active", "delayed", "failed", "completed"),
-            2500,
-          ),
+          withinDeadline(processing.getJobCounts(...processingQueueStates), 2500),
           withinDeadline(sourceRepository.getCollectionWindow(sourceId), 2500),
+          withinDeadline(getRunQueueCounts(processing, runId), 2500),
         ]);
         if (progress.status === "fulfilled") lastProgress = progress.value;
         if (queue.status === "fulfilled") lastQueue = queue.value;
+        if (runQueue.status === "fulfilled") lastRunQueue = runQueue.value;
         if (window.status === "fulfilled" && window.value?.collectionWindow?.deadline) {
           deadline = window.value.collectionWindow.deadline.toISOString();
         }
@@ -958,13 +1018,15 @@ async function withGreenhousePipeline(
           status: lastProgress?.status ?? "awaiting_run",
           dispatched: run.dispatched.size,
           queue: lastQueue,
+          runQueue: lastRunQueue,
           lastFailure,
           receiptsPerSecond: elapsedMs
             ? Math.round(((lastProgress?.committed ?? 0) * 100_000) / elapsedMs) / 100
             : 0,
           timings: timingSummary(run.samples),
-          unavailable: [progress, queue, window].filter((result) => result.status === "rejected")
-            .length,
+          unavailable: [progress, queue, window, runQueue].filter(
+            (result) => result.status === "rejected",
+          ).length,
         };
         if (reportProgress) process.stdout.write(JSON.stringify(snapshot) + "\n");
         return snapshot;
@@ -983,7 +1045,7 @@ async function withGreenhousePipeline(
         if (loseFirstDispatch) {
           await scheduleDueCollections(scheduler);
           await expect
-            .poll(() => collection.getJobState(runId), { timeout: 20_000 })
+            .poll(() => collection.getJobState(runId), { timeout: dispatchRecoveryTimeout })
             .toBe("completed");
           expect(await SnapshotChunk.countDocuments({ sourceId, runId })).toBeGreaterThan(1);
           const processingId = processingJobId(runId, 0);
