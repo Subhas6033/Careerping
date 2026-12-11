@@ -3,10 +3,18 @@ import cors from "cors";
 import helmet from "helmet";
 import compression from "compression";
 import cookieParser from "cookie-parser";
+import { apiRouter } from "./routes/index.js";
+import { errorMiddleware } from "./middlewares/error.middleware.js";
+import { notFound } from "./middlewares/not-found.middleware.js";
+import { requestIdMiddleware } from "./middlewares/request-id.middleware.js";
+import { requestLogger } from "./middlewares/request-logger.middleware.js";
 
 export const app: Express = express();
 
 app.disable("x-powered-by");
+app.set("query parser", "simple");
+app.use(requestIdMiddleware);
+app.use(requestLogger);
 
 app.use(helmet());
 
@@ -38,9 +46,6 @@ app.get("/api/v1/health", (_req, res) => {
   });
 });
 
-app.use((_req, res) => {
-  res.status(404).json({
-    success: false,
-    message: "Route not found",
-  });
-});
+app.use("/api/v1", apiRouter);
+app.use(notFound);
+app.use(errorMiddleware);

@@ -32,7 +32,7 @@ The development seed is explicit and leaves its authorized-provider source disab
 NODE_ENV=development DEV_MONGODB_URI='mongodb+srv://.../careerping_dev' pnpm --filter @careerping/database seed:dev
 ```
 
-No fixture job is created and the seed never runs during API/worker startup. It does not read `MONGODB_URI` and never deletes records.
+The seed creates synthetic fixture jobs and runs only when invoked explicitly. It uses `DEV_MONGODB_URI` and preserves existing records.
 
 The server test command always runs unit contract/utility tests. MongoDB integration tests are explicitly reported as skipped if `TEST_MONGODB_URI` is absent. To run them, point it at a dedicated `careerping_test` database (not `careerping`); the suite creates a per-process database name, initializes declared indexes, and drops only that isolated database after the run:
 
@@ -138,3 +138,27 @@ pnpm exec turbo run test --force
 The integration deadline is independent of the worker's collection window and the authorized live smoke. The fixture and live smoke capture queue totals and run-specific Redis counts before cleanup. Run-specific scans are bounded and flag truncation. Completed counts are retention-limited. The dispatch counter tracks unique job indexes accepted for the current run, and MongoDB receipts provide the durable processing count. Fixture sources are retired between integration cases so their next polling windows cannot enter a later test's queue. The direct Vitest command also accepts `TEST_GREENHOUSE_FIXTURE_CONCURRENCY` from 1 to 4 for controlled experiments.
 
 The live smoke waits for the approved poll separately from its per-run processing budget. Its default is ten minutes, bounded by the documented configuration and the overall test deadline. This budget accommodates the measured delayed-loopback throughput. It does not establish Atlas performance.
+
+## Synthetic discovery API data
+
+Choose a dedicated development database named `careerping_dev` or `careerping_dev_*`. Set `DEV_MONGODB_URI` securely and set the API's `MONGODB_URI` to the same isolated database. The default development seed adds two labeled synthetic companies and a mix of approved, private, and expired jobs. It is idempotent and leaves its collection sources disabled.
+
+```bash
+docker compose up -d redis
+pnpm exec turbo run build --filter=@careerping/server
+NODE_ENV=development pnpm --filter @careerping/database seed:dev
+
+export CLIENT_URL=http://localhost:3000
+export REDIS_URL=redis://127.0.0.1:6380
+pnpm --filter @careerping/server start
+```
+
+```bash
+curl 'http://localhost:5000/api/v1/health'
+curl 'http://localhost:5000/api/v1/jobs?limit=2'
+curl 'http://localhost:5000/api/v1/jobs/search?q=platform'
+curl 'http://localhost:5000/api/v1/companies'
+curl 'http://localhost:5000/api/v1/jobs?limit=101'
+```
+
+For integration tests, supply `TEST_MONGODB_URI` for an isolated replica-set test database and `TEST_REDIS_URL` explicitly. Use `TEST_COLLECTION_TIMEOUT_MS=600000` when running the full suite on Atlas. See the [API contract](../api/jobs.md) for all routes and filters.

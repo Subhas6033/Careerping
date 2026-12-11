@@ -3,6 +3,7 @@ import type { CompanyInput } from "@careerping/shared";
 
 export interface CompanyRecord extends Omit<CompanyInput, "isActive"> {
   isActive: boolean;
+  isPublic?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -12,6 +13,7 @@ export type CompanyModelType = Model<CompanyRecord>;
 
 const companySchema = new Schema<CompanyRecord>(
   {
+    isPublic: { type: Boolean, default: false },
     name: { type: String, required: true, trim: true, minlength: 1, maxlength: 160 },
     slug: {
       type: String,
@@ -52,6 +54,14 @@ function httpUrlValidator(value: string | undefined): boolean {
 
 companySchema.index({ slug: 1 }, { unique: true, name: "company_slug_unique" });
 companySchema.index({ isActive: 1, name: 1, _id: 1 }, { name: "company_browse" });
+
+companySchema.index(
+  { name: 1, _id: 1 },
+  {
+    name: "company_public_name_cursor",
+    partialFilterExpression: { isActive: true, isPublic: true },
+  },
+);
 
 export const Company =
   (mongoose.models.Company as CompanyModelType | undefined) ??

@@ -1,6 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import mongoose from "mongoose";
+import request from "supertest";
+import { app } from "../../src/app.js";
+import {
+  companyDetailsResponseSchema,
+  jobDetailsResponseSchema,
+  JobStatus,
+  type DiscoveredJobInput,
+} from "@careerping/shared";
 import {
   Company,
   Job,
@@ -29,7 +37,7 @@ describe.skipIf(!isolated)("MongoDB persistence integration", () => {
       throw new Error("Connected database name does not match isolated test database");
     await initializeCoreIndexes();
     expect((await verifyCoreIndexes()).every((item) => item.missing.length === 0)).toBe(true);
-  });
+  }, 30_000);
 
   beforeEach(async () => {
     await Promise.all([
@@ -49,7 +57,7 @@ describe.skipIf(!isolated)("MongoDB persistence integration", () => {
       await mongoose.connection.dropDatabase();
       await disconnectDB();
     }
-  });
+  }, 30_000);
 
   it("upserts companies idempotently and enforces unique source identity", async () => {
     const companyInput = { name: "Fixture Employer", slug: "fixture-employer" };
@@ -268,6 +276,192 @@ describe.skipIf(!isolated)("MongoDB persistence integration", () => {
     expect(second.items).toHaveLength(1);
     expect(new Set([...first.items, ...second.items].map((job) => job.id)).size).toBe(3);
   });
+  it("returns empty public pages and safe 404s for missing resources", async () => {
+    for (const path of ["jobs", "jobs/recent", "jobs/search?q=engineer", "companies"]) {
+      const { body } = await request(app).get(`/api/v1/${path}`).expect(200);
+      expect(body.data).toEqual({ items: [] });
+    }
+    const absent = new mongoose.Types.ObjectId().toString();
+    for (const path of [`jobs/${absent}`, `companies/${absent}`, `companies/${absent}/jobs`]) {
+      const { body } = await request(app).get(`/api/v1/${path}`).expect(404);
+      expect(body.error.code).toBe("not_found");
+    }
+  });
+
+  it("enforces job and company publication independently of collection authorization", async () => {
+    const primary = await makeFixture();
+    const hiddenCompany = await makeFixture();
+    await Company.updateOne({ _id: primary.companyId }, { $set: { isPublic: true } });
+    await Source.updateOne({ _id: primary.sourceId }, { $set: { isEnabled: true } });
+    const publicJob = await putPublicJob(primary, "public", {
+      description: "<script>bad()</script> Data platform",
+      jobUrl: "https://example.invalid/job",
+      applyUrl: "https://example.invalid/apply?token=private",
+      sourceMetadata: { requisitionId: "sensitive" },
+    });
+    const privateJob = await putPublicJob(primary, "private", {}, false);
+    const expired = await putPublicJob(primary, "expired");
+    await Job.updateOne({ _id: expired }, { $set: { status: JobStatus.EXPIRED } });
+    const employerHidden = await putPublicJob(hiddenCompany, "company-hidden");
+
+    const list = await request(app).get("/api/v1/jobs/search?q=Engineer").expect(200);
+    expect(list.body.data.items.map(({ id }: { id: string }) => id)).toEqual([publicJob]);
+    expect(list.body.data.items[0]).not.toHaveProperty("description");
+    const single = await request(app).get(`/api/v1/jobs/${publicJob}`).expect(200);
+    expect(jobDetailsResponseSchema.safeParse(single.body).success).toBe(true);
+    expect(single.body.data).toMatchObject({
+      id: publicJob,
+      company: { id: primary.companyId },
+      workMode: "unspecified",
+      status: "active",
+      jobUrl: "https://example.invalid/job",
+    });
+    expect(single.body.data.description).toBe("‹script›bad()‹/script› Data platform");
+    for (const field of [
+      "sourceId",
+      "contentHash",
+      "sourceMetadata",
+      "applyUrl",
+      "salary",
+      "publishedAt",
+      "isPublic",
+    ]) {
+      expect(single.body.data).not.toHaveProperty(field);
+    }
+    for (const id of [privateJob, expired, employerHidden])
+      await request(app).get(`/api/v1/jobs/${id}`).expect(404);
+    await request(app).get(`/api/v1/companies/${hiddenCompany.companyId}/jobs`).expect(404);
+
+    await jobRepository.upsertDiscoveredJob({
+      ...primary,
+      externalId: "public",
+      title: "Engineer public",
+      observedAt: "2026-11-04T00:00:00.000Z",
+    });
+    await request(app).get(`/api/v1/jobs/${publicJob}`).expect(200);
+    await jobRepository.upsertDiscoveredJob({
+      ...primary,
+      externalId: "public",
+      title: "Changed title",
+      observedAt: "2026-11-05T00:00:00.000Z",
+    });
+    await request(app).get(`/api/v1/jobs/${publicJob}`).expect(404);
+    await Company.updateOne({ _id: primary.companyId }, { $set: { isActive: false } });
+    await request(app).get(`/api/v1/companies/${primary.companyId}`).expect(404);
+  });
+
+  it("filters combined job attributes and sorts recent results by discovery", async () => {
+    const fixture = await makeFixture();
+    await Company.updateOne({ _id: fixture.companyId }, { $set: { isPublic: true } });
+    const first = await putPublicJob(fixture, "platform", {
+      title: "Platform Engineer",
+      location: "Bengaluru",
+      country: "India",
+      department: "Engineering",
+      category: "Technology",
+      workMode: "remote",
+      employmentType: "full_time",
+      experience: { level: "mid" },
+      observedAt: "2026-11-02T00:00:00.000Z",
+      publishedAt: "2026-10-01T00:00:00.000Z",
+    });
+    const older = await putPublicJob(fixture, "frontend", {
+      observedAt: "2026-11-01T00:00:00.000Z",
+      publishedAt: "2026-10-10T00:00:00.000Z",
+    });
+    const found = await request(app)
+      .get("/api/v1/jobs")
+      .query({
+        q: "platform",
+        title: "plat",
+        companyId: fixture.companyId,
+        location: "bengaluru",
+        country: "india",
+        department: "engineering",
+        category: "technology",
+        workMode: "remote",
+        employmentType: "full_time",
+        experienceLevel: "mid",
+        discoveredFrom: "2026-11-02T05:30:00+05:30",
+        discoveredTo: "2026-11-02T00:00:00Z",
+        publishedFrom: "2026-10-01T00:00:00Z",
+        publishedTo: "2026-10-01T23:59:59Z",
+      })
+      .expect(200);
+    expect(found.body.data.items.map(({ id }: { id: string }) => id)).toEqual([first]);
+    const recent = await request(app).get("/api/v1/jobs/recent").expect(200);
+    expect(recent.body.data.items.map(({ id }: { id: string }) => id)).toEqual([first, older]);
+    const reverse = await request(app).get("/api/v1/jobs?sort=oldest").expect(200);
+    expect(reverse.body.data.items.map(({ id }: { id: string }) => id)).toEqual([older, first]);
+    const scoped = await request(app)
+      .get(`/api/v1/companies/${fixture.companyId}/jobs?workMode=remote`)
+      .expect(200);
+    expect(scoped.body.data.items.map(({ id }: { id: string }) => id)).toEqual([first]);
+  });
+
+  it("pages tied job search results and binds cursor state to filters and sorting", async () => {
+    const fixture = await makeFixture();
+    await Company.updateOne({ _id: fixture.companyId }, { $set: { isPublic: true } });
+    const ids = [];
+    for (const slot of ["one", "two", "three"]) ids.push(await putPublicJob(fixture, slot));
+    const initial = await request(app).get("/api/v1/jobs/search?q=engineer&limit=1").expect(200);
+    expect(initial.body.data.items[0].id).toBe(ids[2]);
+    const { nextCursor } = initial.body.data;
+    const between = await putPublicJob(fixture, "between", {
+      observedAt: "2026-11-10T00:00:00.000Z",
+    });
+    const next = await request(app)
+      .get("/api/v1/jobs/search")
+      .query({ q: "engineer", limit: 2, cursor: nextCursor })
+      .expect(200);
+    expect(next.body.data.items.map(({ id }: { id: string }) => id)).toEqual([ids[1], ids[0]]);
+    expect(next.body.data).not.toHaveProperty("nextCursor");
+    expect(next.body.data.items.map(({ id }: { id: string }) => id)).not.toContain(between);
+    for (const query of [
+      { q: "different", cursor: nextCursor },
+      { q: "engineer", sort: "oldest", cursor: nextCursor },
+    ])
+      await request(app).get("/api/v1/jobs/search").query(query).expect(400);
+    await request(app).get("/api/v1/companies").query({ cursor: nextCursor }).expect(400);
+  });
+
+  it("searches and pages public companies with tied names and safe details", async () => {
+    const one = await companyRepository.create({
+      name: "Synthetic Studio",
+      slug: "studio-one",
+      website: "https://example.invalid",
+    });
+    const two = await companyRepository.create({ name: "Synthetic Studio", slug: "studio-two" });
+    const privateCompany = await companyRepository.create({
+      name: "Synthetic Private",
+      slug: "studio-private",
+    });
+    await Company.updateMany({ _id: { $in: [one.id, two.id] } }, { $set: { isPublic: true } });
+    const initial = await request(app).get("/api/v1/companies?q=synthetic&limit=1").expect(200);
+    expect(initial.body.data.items[0].id).toBe(one.id);
+    const next = await request(app)
+      .get("/api/v1/companies")
+      .query({
+        q: "synthetic",
+        cursor: initial.body.data.nextCursor,
+      })
+      .expect(200);
+    expect(next.body.data.items.map(({ id }: { id: string }) => id)).toEqual([two.id]);
+    expect(next.body.data).not.toHaveProperty("nextCursor");
+    const descending = await request(app)
+      .get("/api/v1/companies?sort=name_desc&limit=1")
+      .expect(200);
+    expect(descending.body.data.items[0].id).toBe(two.id);
+    const detail = await request(app).get(`/api/v1/companies/${one.id}`).expect(200);
+    expect(companyDetailsResponseSchema.safeParse(detail.body).success).toBe(true);
+    expect(detail.body.data).toEqual({
+      id: one.id,
+      name: one.name,
+      slug: one.slug,
+      website: one.website,
+    });
+    await request(app).get(`/api/v1/companies/${privateCompany.id}`).expect(404);
+  });
 });
 
 async function makeFixture(): Promise<{ companyId: string; sourceId: string }> {
@@ -283,6 +477,23 @@ async function makeFixture(): Promise<{ companyId: string; sourceId: string }> {
   return { companyId: company.id, sourceId: source.id };
 }
 
+async function putPublicJob(
+  fixture: { companyId: string; sourceId: string },
+  externalId: string,
+  input: Partial<DiscoveredJobInput> = {},
+  isPublic = true,
+) {
+  const { job } = await jobRepository.upsertDiscoveredJob({
+    ...fixture,
+    externalId,
+    title: `Engineer ${externalId}`,
+    observedAt: "2026-11-03T00:00:00.000Z",
+    ...input,
+  });
+  if (isPublic) await Job.updateOne({ _id: job.id }, { $set: { isPublic: true } });
+  return job.id;
+}
+
 function createIsolatedTestUri(input: string): { uri: string; databaseName: string } {
   const url = new URL(input);
   if (url.protocol !== "mongodb:" && url.protocol !== "mongodb+srv:")
@@ -291,6 +502,6 @@ function createIsolatedTestUri(input: string): { uri: string; databaseName: stri
   if (!/^careerping_test(?:_[a-z0-9_-]+)?$/i.test(configuredName)) {
     throw new Error("TEST_MONGODB_URI must target a dedicated careerping_test database");
   }
-  const databaseName = `${configuredName}_it_${process.pid}_${randomBytes(4).toString("hex")}`;
+  const databaseName = `careerping_test_api_${randomBytes(8).toString("hex")}`;
   return { uri: mongoUriForDatabase(input, databaseName), databaseName };
 }

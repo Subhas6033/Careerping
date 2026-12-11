@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { publicObjectIdSchema, publicPageQuerySchema } from "./pagination.schema.js";
 
 const httpUrl = z
   .string()
@@ -46,3 +47,23 @@ export const companySchema = z
   .strict();
 
 export const companyUpdateSchema = companySchema.partial().omit({ slug: true });
+
+export const publicCompanySummarySchema = z.object({
+  id: publicObjectIdSchema,
+  name: companySchema.shape.name,
+  slug: companySlugSchema,
+  logoUrl: companySchema.shape.logoUrl,
+});
+
+export const publicCompanySchema = publicCompanySummarySchema.extend({
+  website: companySchema.shape.website,
+  careersUrl: companySchema.shape.careersUrl,
+  description: companySchema.shape.description,
+  industry: companySchema.shape.industry,
+  headquarters: companySchema.shape.headquarters,
+});
+
+export const companyListQuerySchema = publicPageQuerySchema.extend({
+  q: z.string().trim().min(2).max(100).optional(),
+  sort: z.enum(["name_asc", "name_desc"]).default("name_asc"),
+});

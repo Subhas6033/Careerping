@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { publicCompanySummarySchema } from "./company.schema.js";
+import { publicObjectIdSchema, publicPageQuerySchema } from "./pagination.schema.js";
 import { EMPLOYMENT_TYPES, SALARY_PERIODS } from "../constants/job-types.js";
 import { EXPERIENCE_LEVELS } from "../constants/experience-levels.js";
 import { WORK_MODES } from "../constants/work-modes.js";
@@ -136,3 +138,92 @@ export const discoveredJobSchema = z
   });
 
 export const jobStatusSchema = z.enum(JOB_STATUSES);
+
+const filterText = z.string().trim().min(1).max(100);
+const filterDate = z.iso
+  .datetime({ offset: true })
+  .transform((value) => new Date(value).toISOString());
+const keyword = z
+  .string()
+  .trim()
+  .min(2)
+  .max(100)
+  .transform((value) => (value.match(/[\p{L}\p{N}]+/gu) ?? []).join(" ").toLowerCase())
+  .pipe(
+    z
+      .string()
+      .min(2)
+      .refine((value) => value.split(" ").length <= 10),
+  );
+
+const jobFilters = publicPageQuerySchema.extend({
+  q: keyword.optional(),
+  title: filterText.optional(),
+  companyId: publicObjectIdSchema.optional(),
+  location: filterText.optional(),
+  country: filterText.optional(),
+  department: filterText.optional(),
+  category: filterText.optional(),
+  workMode: z.enum(WORK_MODES).optional(),
+  employmentType: z.enum(EMPLOYMENT_TYPES).optional(),
+  experienceLevel: z.enum(EXPERIENCE_LEVELS).optional(),
+  discoveredFrom: filterDate.optional(),
+  discoveredTo: filterDate.optional(),
+  publishedFrom: filterDate.optional(),
+  publishedTo: filterDate.optional(),
+  sort: z.enum(["newest", "oldest"]).default("newest"),
+});
+
+function validateJobDates(
+  value: {
+    discoveredFrom?: string;
+    discoveredTo?: string;
+    publishedFrom?: string;
+    publishedTo?: string;
+  },
+  context: z.RefinementCtx,
+) {
+  for (const [from, to] of [
+    ["discoveredFrom", "discoveredTo"],
+    ["publishedFrom", "publishedTo"],
+  ] as const) {
+    if (value[from] && value[to] && Date.parse(value[from]) > Date.parse(value[to]))
+      context.addIssue({ code: "custom", path: [to], message: "End must be on or after start" });
+  }
+}
+
+export const jobListQuerySchema = jobFilters.superRefine(validateJobDates);
+export const recentJobQuerySchema = jobFilters
+  .extend({ sort: z.literal("newest").default("newest") })
+  .superRefine(validateJobDates);
+export const jobSearchQuerySchema = jobFilters.extend({ q: keyword }).superRefine(validateJobDates);
+export const companyJobQuerySchema = jobFilters
+  .omit({ companyId: true })
+  .superRefine(validateJobDates);
+
+export const publicJobListItemSchema = z.object({
+  id: publicObjectIdSchema,
+  title: discoveredJobSchema.shape.title,
+  company: publicCompanySummarySchema,
+  location: discoveredJobSchema.shape.location,
+  country: discoveredJobSchema.shape.country,
+  department: discoveredJobSchema.shape.department,
+  category: discoveredJobSchema.shape.category,
+  workMode: z.enum(WORK_MODES),
+  employmentType: discoveredJobSchema.shape.employmentType,
+  experience: experienceSchema.optional(),
+  publishedAt: z.iso.datetime().optional(),
+  discoveredAt: z.iso.datetime(),
+  status: z.literal("active"),
+});
+
+export const publicJobDetailSchema = publicJobListItemSchema.extend({
+  description: discoveredJobSchema.shape.description,
+  skills: discoveredJobSchema.shape.skills,
+  education: discoveredJobSchema.shape.education,
+  graduationEligibility: graduationSchema.optional(),
+  salary: salarySchema.optional(),
+  currency: discoveredJobSchema.shape.currency,
+  jobUrl: optionalHttpUrl,
+  applyUrl: optionalHttpUrl,
+});

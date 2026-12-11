@@ -1,3 +1,5 @@
+import type { z } from "zod";
+import type { companyListQuerySchema, publicCompanySchema } from "../schemas/company.schema.js";
 export interface CompanyInput {
   name: string;
   slug: string;
@@ -16,3 +18,6 @@ export interface CompanyDto extends CompanyInput {
   createdAt: string;
   updatedAt: string;
 }
+
+export type CompanyListQuery = z.output<typeof companyListQuerySchema>;
+export type PublicCompany = z.output<typeof publicCompanySchema>;

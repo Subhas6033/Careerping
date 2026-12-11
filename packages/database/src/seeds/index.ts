@@ -6,7 +6,11 @@ import { initializeCoreIndexes } from "../utils/indexes.js";
 import { sanitizeError } from "../utils/safe-error.js";
 import { mongoUriForDatabase } from "../utils/mongo-uri.js";
 import { seedDevelopmentCompany } from "./companies.seed.js";
-import { manageGreenhouseDevelopmentSource, seedDevelopmentSource } from "./sources.seed.js";
+import {
+  manageGreenhouseDevelopmentSource,
+  seedDevelopmentJobs,
+  seedDevelopmentSource,
+} from "./sources.seed.js";
 
 export { seedDevelopmentCompany } from "./companies.seed.js";
 export { seedDevelopmentSource } from "./sources.seed.js";
@@ -61,8 +65,22 @@ export async function runDevelopmentSeeds(mode = "fixtures"): Promise<void> {
       return;
     }
     const company = await seedDevelopmentCompany();
-    await seedDevelopmentSource(company);
-    console.info("CareerPing development fixtures are ready; the source remains disabled.");
+    const second = await companyRepository.upsertBySlug({
+      name: "CareerPing Synthetic Studio",
+      slug: "careerping-synthetic-studio",
+      description: "Synthetic directory fixture, no real employer.",
+      industry: "Design",
+    });
+    const sources = await Promise.all(
+      [company, second].map(async (entry) => ({
+        company: entry,
+        source: await seedDevelopmentSource(entry),
+      })),
+    );
+    await seedDevelopmentJobs(sources);
+    console.info(
+      "Synthetic CareerPing directory and job fixtures are ready. Collection sources are disabled.",
+    );
   } finally {
     await disconnectDB();
   }
