@@ -1,14 +1,24 @@
-import { randomUUID } from "node:crypto";
-import { discoveredJobSchema, type ProcessingPayload } from "@careerping/shared";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  discoveredJobSchema,
+  MAX_PROCESSING_PAYLOAD_BYTES,
+  MAX_SNAPSHOT_BYTES,
+  MAX_SNAPSHOT_CHUNK_BYTES,
+  MAX_SNAPSHOT_CHUNK_JOBS,
+  MAX_SNAPSHOT_JOBS,
+  type ProcessingPayload,
+} from "@careerping/shared";
 import mongoose, { Types } from "mongoose";
-import { jobRepository } from "./job.repository.js";
+import { InactiveCollectionWindowError, jobRepository } from "./job.repository.js";
 import { sourceRepository } from "./source.repository.js";
 import { Source } from "../models/source.model.js";
 import {
+  SnapshotChunk,
   SourceLog,
   SourceLogStatus,
   type CollectionManifest,
   type SourceLogRecord,
+  type SnapshotChunkDescriptor,
 } from "../models/source-log.model.js";
 import { decodeJobCursor, encodeJobCursor, parsePagination } from "../utils/pagination.js";
 import { parseObjectId } from "../utils/object-id.js";
@@ -20,6 +30,75 @@ const transactionOptions = {
   ...majorityWrite,
   readConcern: { level: "snapshot" },
 } as const;
+
+const CHUNK_RETENTION_MS = 2 * 60 * 60 * 1000;
+const DISPATCH_MAX_BYTES = 4 * 1024 * 1024;
+type PreparedManifest = Pick<CollectionManifest, "observedAt" | "completeness"> & {
+  jobs: string[];
+};
+
+function* splitSnapshot(manifest: PreparedManifest, sourceId: string) {
+  const ids = new Set<string>();
+  let sequence = 0;
+  let start = 0;
+  let bytes = 0;
+  let totalBytes = 0;
+  let jobs: string[] = [];
+  const observedAt = manifest.observedAt.toISOString();
+  for (const serialized of manifest.jobs) {
+    const size = Buffer.byteLength(serialized);
+    totalBytes += size;
+    if (size > MAX_PROCESSING_PAYLOAD_BYTES || totalBytes > MAX_SNAPSHOT_BYTES) {
+      throw new RangeError("Snapshot response exceeds manifest capacity");
+    }
+    const job = discoveredJobSchema.parse(JSON.parse(serialized));
+    if (job.sourceId !== sourceId || job.observedAt !== observedAt || ids.has(job.externalId)) {
+      throw new TypeError("Invalid or duplicate snapshot observation");
+    }
+    ids.add(job.externalId);
+    if (jobs.length === MAX_SNAPSHOT_CHUNK_JOBS || bytes + size > MAX_SNAPSHOT_CHUNK_BYTES) {
+      yield { sequence, start, jobs, encodedBytes: bytes };
+      start += jobs.length;
+      sequence += 1;
+      jobs = [];
+      bytes = 0;
+    }
+    jobs.push(serialized);
+    bytes += size;
+  }
+  if (jobs.length) yield { sequence, start, jobs, encodedBytes: bytes };
+}
+
+function pendingExecution(identity: ReturnType<typeof executionIdentity>, token: string) {
+  return {
+    ...identity,
+    status: SourceLogStatus.RUNNING,
+    executionToken: token,
+    manifest: { $exists: false },
+    $expr: { $gt: ["$executionLeaseUntil", "$$NOW"] },
+  };
+}
+
+export interface ObservationTimings {
+  transactionAttempts: number;
+  manifestLookupMs: number;
+  jobUpsertMs: number;
+  receiptAndCounterMs: number;
+}
+
+async function measure<T>(
+  timings: ObservationTimings | undefined,
+  phase: "manifestLookupMs" | "jobUpsertMs" | "receiptAndCounterMs",
+  execute: () => Promise<T>,
+): Promise<T> {
+  if (!timings) return execute();
+  const start = performance.now();
+  try {
+    return await execute();
+  } finally {
+    timings[phase] += performance.now() - start;
+  }
+}
 
 export interface SourceLogDto {
   id: string;
@@ -53,8 +132,48 @@ export interface RunCounters {
 }
 
 export const sourceLogRepository = {
-  async getExecution(sourceId: string, runId: string) {
-    return SourceLog.findOne(executionIdentity(sourceId, runId)).lean();
+  async getProcessingProgress(sourceId: string, runId: string) {
+    const run = await SourceLog.findOne(executionIdentity(sourceId, runId))
+      .select(
+        "status fetchedCount insertedCount updatedCount unchangedCount staleCount failedCount lastReceiptAt snapshotComplete manifest.receipts",
+      )
+      .lean();
+    if (!run) return null;
+    const {
+      status,
+      fetchedCount,
+      insertedCount,
+      updatedCount,
+      unchangedCount,
+      staleCount = 0,
+      failedCount,
+    } = run;
+    const committed = run.manifest
+      ? run.manifest.receipts.filter((receipt) => receipt !== "pending").length
+      : insertedCount + updatedCount + unchangedCount + staleCount;
+    return {
+      status,
+      expected: fetchedCount,
+      sealedManifestCount:
+        run.manifest?.receipts.length ??
+        (fetchedCount || run.snapshotComplete || status === SourceLogStatus.PARTIALLY_SUCCEEDED
+          ? fetchedCount
+          : null),
+      committed,
+      remaining: Math.max(0, fetchedCount - committed),
+      insertedCount,
+      updatedCount,
+      unchangedCount,
+      staleCount,
+      failedCount,
+      lastReceiptAt: run.lastReceiptAt?.toISOString(),
+    };
+  },
+
+  async getExecution(sourceId: string, runId: string, includeLegacyJobs = true) {
+    const query = SourceLog.findOne(executionIdentity(sourceId, runId));
+    if (!includeLegacyJobs) query.select("-manifest.jobs");
+    return query.lean();
   },
 
   async claimExecution(
@@ -94,18 +213,81 @@ export const sourceLogRepository = {
     sourceId: string,
     runId: string,
     token: string,
-    manifest: CollectionManifest,
+    manifest: PreparedManifest,
+    signal?: AbortSignal,
   ) {
+    if (
+      manifest.jobs.length > MAX_SNAPSHOT_JOBS ||
+      !["complete", "partial"].includes(manifest.completeness)
+    ) {
+      throw new RangeError("Invalid snapshot capacity or completeness");
+    }
+    const identity = executionIdentity(sourceId, runId);
+    const ownership = pendingExecution(identity, token);
+    const generation = { ...identity, generation: token };
+    const createdAt = new Date();
+    const expiresAt = new Date(createdAt.getTime() + CHUNK_RETENTION_MS);
+    const chunks: SnapshotChunkDescriptor[] = [];
+    let encodedBytes = 0;
+    for (const { jobs, sequence, start, encodedBytes: size } of splitSnapshot(manifest, sourceId)) {
+      signal?.throwIfAborted();
+      if (!(await SourceLog.exists(ownership))) return false;
+      const digest = createHash("sha256");
+      for (const job of jobs) digest.update(job).update("\n");
+      const descriptor = {
+        sequence,
+        start,
+        count: jobs.length,
+        encodedBytes: size,
+        digest: digest.digest("hex"),
+      };
+      await SnapshotChunk.updateOne(
+        { ...generation, sequence },
+        { $setOnInsert: { ...generation, ...descriptor, jobs, createdAt, expiresAt } },
+        { upsert: true, ...majorityWrite },
+      );
+      chunks.push(descriptor);
+      encodedBytes += size;
+    }
+
+    signal?.throwIfAborted();
+    const stored = await SnapshotChunk.find(generation)
+      .select("sequence start count encodedBytes digest")
+      .sort({ sequence: 1 })
+      .limit(chunks.length + 1)
+      .readConcern("majority")
+      .lean();
+    if (
+      stored.length !== chunks.length ||
+      chunks.some((expected, index) => {
+        const actual = stored[index];
+        return (
+          !actual ||
+          actual.sequence !== expected.sequence ||
+          actual.start !== expected.start ||
+          actual.count !== expected.count ||
+          actual.encodedBytes !== expected.encodedBytes ||
+          actual.digest !== expected.digest
+        );
+      })
+    )
+      throw new Error("Snapshot staging did not match the manifest");
+
+    signal?.throwIfAborted();
     const result = await SourceLog.updateOne(
+      ownership,
       {
-        ...executionIdentity(sourceId, runId),
-        executionToken: token,
-        executionLeaseUntil: { $gt: new Date() },
-        status: SourceLogStatus.RUNNING,
-        manifest: { $exists: false },
-      },
-      {
-        $set: { manifest, fetchedCount: manifest.jobs.length },
+        $set: {
+          manifest: {
+            observedAt: manifest.observedAt,
+            completeness: manifest.completeness,
+            generation: token,
+            chunks,
+            encodedBytes,
+            receipts: manifest.jobs.map(() => "pending"),
+          },
+          fetchedCount: manifest.jobs.length,
+        },
         $unset: { executionToken: 1, executionLeaseUntil: 1 },
       },
       majorityWrite,
@@ -113,57 +295,165 @@ export const sourceLogRepository = {
     return result.modifiedCount === 1;
   },
 
+  async getPendingObservations(sourceId: string, runId: string, limit: number) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SNAPSHOT_CHUNK_JOBS) {
+      throw new RangeError("Invalid dispatch batch size");
+    }
+    const identity = executionIdentity(sourceId, runId);
+    const run = await SourceLog.findOne(identity).select("-manifest.jobs").lean();
+    if (!run?.manifest || run.status !== SourceLogStatus.RUNNING) return null;
+    const manifest = run.manifest;
+    const indexes: number[] = [];
+    for (const [index, receipt] of manifest.receipts.entries()) {
+      if (receipt === "pending") indexes.push(index);
+      if (indexes.length === limit) break;
+    }
+    const entries: { index: number; job: string }[] = [];
+    let bytes = 0;
+    const append = (index: number, job: string | undefined) => {
+      if (job === undefined) throw new Error("Missing observation in sealed manifest");
+      bytes += Buffer.byteLength(job);
+      if (bytes > DISPATCH_MAX_BYTES) return false;
+      entries.push({ index, job });
+      return true;
+    };
+    if (manifest.generation) {
+      let cursor = 0;
+      for (const chunk of manifest.chunks ?? []) {
+        const index = indexes[cursor];
+        if (index === undefined) break;
+        if (index >= chunk.start + chunk.count) continue;
+        const stored = await SnapshotChunk.findOne({
+          ...identity,
+          generation: manifest.generation,
+          sequence: chunk.sequence,
+          digest: chunk.digest,
+        })
+          .select("jobs")
+          .lean();
+        while (cursor < indexes.length) {
+          const index = indexes[cursor];
+          if (index === undefined || index >= chunk.start + chunk.count) break;
+          if (!append(index, stored?.jobs[index - chunk.start])) {
+            return { observedAt: manifest.observedAt, entries };
+          }
+          cursor++;
+        }
+      }
+      if (cursor !== indexes.length) throw new Error("Missing chunk in sealed manifest");
+    } else if (indexes.length) {
+      const legacy = await SourceLog.findOne({ ...identity, status: SourceLogStatus.RUNNING })
+        .select("manifest.jobs")
+        .lean();
+      if (!legacy?.manifest) return null;
+      for (const index of indexes) {
+        if (!append(index, legacy.manifest.jobs?.[index])) break;
+      }
+    }
+    return { observedAt: manifest.observedAt, entries };
+  },
+
   async persistObservation(payload: ProcessingPayload, scheduledAt: Date) {
+    return (await this.persistObservationWithStatus(payload, scheduledAt)).outcome;
+  },
+
+  async persistObservationWithStatus(
+    payload: ProcessingPayload,
+    scheduledAt: Date,
+    timings?: ObservationTimings,
+  ) {
     return mongoose.connection.transaction(async (session) => {
       const identity = executionIdentity(payload.sourceId, payload.collectionRunId);
-      const run = await SourceLog.findOne(identity)
-        .select({
-          status: 1,
-          "manifest.observedAt": 1,
-          "manifest.jobs": { $slice: [payload.index, 1] },
-          "manifest.receipts": { $slice: [payload.index, 1] },
-        })
-        .session(session)
-        .lean();
-      if (!run || run.status !== SourceLogStatus.RUNNING || !run.manifest) return "inactive";
-      const source = await Source.findById(identity.sourceId)
-        .session(session)
-        .select("isEnabled collectionWindow")
-        .lean();
-      if (
-        !source?.isEnabled ||
-        source.collectionWindow?.scheduledAt.getTime() !== scheduledAt.getTime() ||
-        !source.collectionWindow.deadline ||
-        source.collectionWindow.deadline <= new Date()
-      )
-        return "inactive";
-      const receipt = run.manifest.receipts[0];
-      const storedJob = run.manifest.jobs[0];
-      if (
-        !storedJob ||
-        !receipt ||
-        run.manifest.observedAt.toISOString() !== payload.observedAt ||
-        JSON.stringify(payload.job) !== storedJob
-      )
-        return "invalid";
-      if (receipt !== "pending") return "duplicate";
+      if (timings) timings.transactionAttempts++;
+      const run = await measure(timings, "manifestLookupMs", async () =>
+        SourceLog.findOne(identity)
+          .select({
+            status: 1,
+            fetchedCount: 1,
+            insertedCount: 1,
+            updatedCount: 1,
+            unchangedCount: 1,
+            staleCount: 1,
+            "manifest.observedAt": 1,
+            "manifest.generation": 1,
+            "manifest.chunks": 1,
+            "manifest.receipts": { $slice: [payload.index, 1] },
+          })
+          .session(session)
+          .lean(),
+      );
+      if (!run?.manifest || run.status !== SourceLogStatus.RUNNING) {
+        return { outcome: "inactive", ready: false } as const;
+      }
+      const manifest = run.manifest;
+      const receipt = manifest.receipts[0];
+      if (!receipt || manifest.observedAt.toISOString() !== payload.observedAt) {
+        return { outcome: "invalid", ready: false } as const;
+      }
+      let storedJob: string | undefined;
+      if (manifest.generation) {
+        const descriptor = manifest.chunks?.find(
+          ({ start, count }) => payload.index >= start && payload.index < start + count,
+        );
+        if (!descriptor) return { outcome: "invalid", ready: false } as const;
+        const chunk = await measure(timings, "manifestLookupMs", async () =>
+          SnapshotChunk.findOne({
+            ...identity,
+            generation: manifest.generation,
+            sequence: descriptor.sequence,
+            digest: descriptor.digest,
+          })
+            .select({ jobs: { $slice: [payload.index - descriptor.start, 1] } })
+            .session(session)
+            .lean(),
+        );
+        storedJob = chunk?.jobs[0];
+      } else {
+        const legacy = await measure(timings, "manifestLookupMs", async () =>
+          SourceLog.findOne(identity)
+            .select({ "manifest.observedAt": 1, "manifest.jobs": { $slice: [payload.index, 1] } })
+            .session(session)
+            .lean(),
+        );
+        storedJob = legacy?.manifest?.jobs?.[0];
+      }
+      if (!storedJob || JSON.stringify(payload.job) !== storedJob) {
+        return { outcome: "invalid", ready: false } as const;
+      }
+      const processed =
+        run.insertedCount + run.updatedCount + run.unchangedCount + (run.staleCount ?? 0);
+      if (receipt !== "pending")
+        return { outcome: "duplicate", ready: processed === run.fetchedCount } as const;
 
       const input = discoveredJobSchema.parse(JSON.parse(storedJob));
-      const { outcome } = await jobRepository.upsertDiscoveredJob(input, session);
-      const result = await SourceLog.updateOne(
-        {
-          ...identity,
-          status: SourceLogStatus.RUNNING,
-          [`manifest.receipts.${payload.index}`]: "pending",
-        },
-        {
-          $set: { [`manifest.receipts.${payload.index}`]: outcome },
-          $inc: { [`${outcome}Count`]: 1 },
-        },
-        { session },
+      const observation = await measure(timings, "jobUpsertMs", async () => {
+        try {
+          return await jobRepository.upsertDiscoveredJob(input, session, scheduledAt);
+        } catch (error) {
+          if (error instanceof InactiveCollectionWindowError) return null;
+          throw error;
+        }
+      });
+      if (!observation) return { outcome: "inactive", ready: false } as const;
+      const { outcome } = observation;
+      const result = await measure(timings, "receiptAndCounterMs", async () =>
+        SourceLog.updateOne(
+          {
+            ...identity,
+            status: SourceLogStatus.RUNNING,
+            "manifest.generation": manifest.generation ?? { $exists: false },
+            [`manifest.receipts.${payload.index}`]: "pending",
+          },
+          {
+            $set: { [`manifest.receipts.${payload.index}`]: outcome },
+            $inc: { [`${outcome}Count`]: 1 },
+            $currentDate: { lastReceiptAt: true },
+          },
+          { session },
+        ),
       );
       if (result.modifiedCount !== 1) throw new Error("Processing receipt write conflict");
-      return outcome;
+      return { outcome, ready: processed + 1 === run.fetchedCount };
     }, transactionOptions);
   },
 
@@ -176,41 +466,48 @@ export const sourceLogRepository = {
       code: string;
       pendingIndex?: number;
       requiresMissingManifest?: boolean;
+      retryNotBefore?: Date;
     },
   ): Promise<boolean> {
-    return mongoose.connection.transaction(async (session) => {
-      const identity = executionIdentity(sourceId, runId);
+    const identity = executionIdentity(sourceId, runId);
+    const finalized = await mongoose.connection.transaction(async (session) => {
       const source = await Source.findOne({
         _id: identity.sourceId,
         "collectionWindow.scheduledAt": scheduledAt,
       })
         .session(session)
         .lean();
-      if (!source?.collectionWindow) return false;
+      if (!source?.collectionWindow) return null;
       const run = await SourceLog.findOne(identity)
         .select("-manifest.jobs")
         .session(session)
         .lean();
-      if (!run) return false;
+      if (!run) return null;
       if (run.status !== SourceLogStatus.RUNNING) {
-        return sourceRepository.releaseCollectionWindow(
+        const released = await sourceRepository.releaseCollectionWindow(
           sourceId,
           scheduledAt,
           new Date(Date.now() + source.pollingIntervalSeconds * 1000),
           session,
         );
+        return released ? { generation: undefined } : null;
       }
       const now = new Date(Math.max(Date.now(), run.startedAt.getTime()));
-      if (run.executionLeaseUntil && run.executionLeaseUntil > now) return false;
-      const finished = run.manifest && run.manifest.receipts.every((value) => value !== "pending");
-      if (failure?.requiresMissingManifest && run.manifest) return false;
+      if (run.executionLeaseUntil && run.executionLeaseUntil > now) return null;
+      const finished =
+        run.manifest &&
+        run.manifest.receipts.length === run.fetchedCount &&
+        run.insertedCount + run.updatedCount + run.unchangedCount + (run.staleCount ?? 0) ===
+          run.fetchedCount &&
+        run.manifest.receipts.every((value) => value !== "pending");
+      if (failure?.requiresMissingManifest && run.manifest) return null;
       if (
         failure?.pendingIndex !== undefined &&
         run.manifest?.receipts[failure.pendingIndex] !== "pending"
       )
-        return false;
+        return null;
       const deadline = source.collectionWindow.deadline;
-      if (!finished && !failure && source.isEnabled && (!deadline || deadline > now)) return false;
+      if (!finished && !failure && source.isEnabled && (!deadline || deadline > now)) return null;
 
       let status: SourceLogStatus;
       let code: string | undefined;
@@ -237,7 +534,12 @@ export const sourceLogRepository = {
         code = failure?.code ?? "run_deadline_exceeded";
       }
 
-      const nextCollectionAt = new Date(now.getTime() + source.pollingIntervalSeconds * 1000);
+      const nextCollectionAt = new Date(
+        Math.max(
+          now.getTime() + source.pollingIntervalSeconds * 1000,
+          failure?.retryNotBefore?.getTime() ?? 0,
+        ),
+      );
       const observation = { checkedAt: run.startedAt, nextCollectionAt };
       if (status === SourceLogStatus.SUCCEEDED) {
         await sourceRepository.recordSuccess(sourceId, observation, session);
@@ -280,8 +582,16 @@ export const sourceLogRepository = {
         },
         { session },
       );
-      return true;
+      return { generation: run.manifest?.generation };
     }, transactionOptions);
+    if (finalized?.generation) {
+      // Cleanup is outside the transaction. A failed delete or process crash falls back to TTL.
+      await SnapshotChunk.deleteMany(
+        { ...identity, generation: finalized.generation },
+        majorityWrite,
+      ).catch(() => undefined);
+    }
+    return finalized !== null;
   },
 
   async startRun(

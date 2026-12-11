@@ -30,6 +30,7 @@ export interface SafeJobMetadata {
   requisitionId?: string;
   jobCode?: string;
   locationId?: string;
+  offices?: { id: string; name: string; location?: string }[];
 }
 
 /** Normalized provider observation accepted at the persistence boundary. */
@@ -56,6 +57,7 @@ export interface DiscoveredJobInput {
   applyUrl?: string;
   contentHash?: string;
   publishedAt?: string;
+  providerUpdatedAt?: string;
   observedAt?: string;
   sourceMetadata?: SafeJobMetadata;
 }
@@ -85,6 +87,7 @@ export interface JobDto {
   applyUrl?: string;
   contentHash?: string;
   publishedAt?: string;
+  providerUpdatedAt?: string;
   discoveredAt: string;
   firstSeenAt: string;
   lastSeenAt: string;

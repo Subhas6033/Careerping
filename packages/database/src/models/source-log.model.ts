@@ -14,9 +14,61 @@ export type SourceLogStatus = (typeof SourceLogStatus)[keyof typeof SourceLogSta
 export interface CollectionManifest {
   observedAt: Date;
   completeness: "complete" | "partial";
-  jobs: string[];
+  /** Inline jobs exist only on manifests written by older workers. */
+  jobs?: string[];
+  generation?: string;
+  chunks?: SnapshotChunkDescriptor[];
+  encodedBytes?: number;
   receipts: string[];
 }
+
+export interface SnapshotChunkDescriptor {
+  sequence: number;
+  start: number;
+  count: number;
+  encodedBytes: number;
+  digest: string;
+}
+
+export interface SnapshotChunkRecord extends SnapshotChunkDescriptor {
+  sourceId: Types.ObjectId;
+  runId: string;
+  generation: string;
+  jobs: string[];
+  createdAt: Date;
+  expiresAt: Date;
+}
+
+const chunkBounds = {
+  sequence: { type: Number, required: true },
+  start: { type: Number, required: true },
+  count: { type: Number, required: true },
+  encodedBytes: { type: Number, required: true },
+  digest: { type: String, required: true },
+};
+
+const snapshotChunkSchema = new Schema<SnapshotChunkRecord>(
+  {
+    sourceId: { type: Schema.Types.ObjectId, required: true },
+    runId: { type: String, required: true },
+    generation: { type: String, required: true },
+    ...chunkBounds,
+    jobs: { type: [String], required: true },
+    createdAt: { type: Date, required: true },
+    expiresAt: { type: Date, required: true },
+  },
+  { strict: "throw", collection: "snapshotChunks" },
+);
+
+snapshotChunkSchema.index(
+  { sourceId: 1, runId: 1, generation: 1, sequence: 1 },
+  { unique: true, name: "snapshot_chunk_identity" },
+);
+snapshotChunkSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, name: "snapshot_chunk_ttl" });
+
+export const SnapshotChunk =
+  (mongoose.models.SnapshotChunk as Model<SnapshotChunkRecord> | undefined) ??
+  model<SnapshotChunkRecord>("SnapshotChunk", snapshotChunkSchema);
 
 export interface SourceLogRecord {
   sourceId: Types.ObjectId;
@@ -35,6 +87,7 @@ export interface SourceLogRecord {
   error?: string;
   manifest?: CollectionManifest;
   staleCount?: number;
+  lastReceiptAt?: Date;
   executionAttempts?: number;
   executionToken?: string;
   executionLeaseUntil?: Date;
@@ -70,7 +123,13 @@ const sourceLogSchema = new Schema<SourceLogRecord>(
         {
           observedAt: { type: Date, required: true },
           completeness: { type: String, enum: ["complete", "partial"], required: true },
-          jobs: { type: [String], required: true },
+          jobs: { type: [String], default: undefined },
+          generation: String,
+          chunks: {
+            type: [new Schema<SnapshotChunkDescriptor>(chunkBounds, { _id: false })],
+            default: undefined,
+          },
+          encodedBytes: Number,
           receipts: { type: [String], required: true },
         },
         { _id: false },
@@ -78,6 +137,7 @@ const sourceLogSchema = new Schema<SourceLogRecord>(
       default: undefined,
     },
     staleCount: { type: Number, min: 0 },
+    lastReceiptAt: Date,
     executionAttempts: { type: Number, min: 0 },
     executionToken: String,
     executionLeaseUntil: Date,

@@ -32,6 +32,7 @@ export function collectionProcessor(
     }
 
     let token: string | null = null;
+    let runDeadline: Date | undefined;
     try {
       const state = await sourceRepository.getCollectionWindow(sourceId);
       const window = state?.collectionWindow;
@@ -62,6 +63,7 @@ export function collectionProcessor(
         return;
       }
 
+      runDeadline = deadline;
       token = await sourceLogRepository.claimExecution(
         sourceId,
         collectionRunId,
@@ -87,16 +89,25 @@ export function collectionProcessor(
           Math.max(1, Math.min(COLLECTOR_TIMEOUT_MS, deadline.getTime() - Date.now())),
         );
         const signal = workerSignal ? AbortSignal.any([workerSignal, timeout]) : timeout;
-        const snapshot = await collector.collect({
-          source,
-          collectionRunId,
-          correlationId,
-          signal,
-        });
-        if (signal.aborted) throw new CollectionError("collection_interrupted", true);
-        const manifest = prepareManifest(payload, source, snapshot);
+        const manifest = await collector
+          .collect({
+            source,
+            collectionRunId,
+            correlationId,
+            signal,
+          })
+          .then((snapshot) => {
+            if (signal.aborted) throw new CollectionError("collection_interrupted", true);
+            return prepareManifest(payload, source, snapshot);
+          });
         if (
-          !(await sourceLogRepository.publishManifest(sourceId, collectionRunId, token, manifest))
+          !(await sourceLogRepository.publishManifest(
+            sourceId,
+            collectionRunId,
+            token,
+            manifest,
+            signal,
+          ))
         ) {
           throw new CollectionError("collection_interrupted", true);
         }
@@ -112,7 +123,7 @@ export function collectionProcessor(
           "Collection manifest stored",
         );
       } else {
-        const execution = await sourceLogRepository.getExecution(sourceId, collectionRunId);
+        const execution = await sourceLogRepository.getExecution(sourceId, collectionRunId, false);
         if (execution?.status !== "running") return;
         if (!execution.manifest) {
           const leaseUntil = execution.executionLeaseUntil?.getTime() ?? 0;
@@ -137,14 +148,26 @@ export function collectionProcessor(
           );
       const code = error instanceof CollectionError ? error.code : "collection_operation_failed";
       logger.warn({ sourceId, collectionRunId, correlationId, code }, "Collection attempt failed");
-      const permanent = error instanceof CollectionError && !error.retryable;
-      const exhausted = token && job.attemptsMade + 1 >= (job.opts?.attempts ?? maxAttempts);
+      const retryAt = error instanceof CollectionError ? error.retryAt : undefined;
+      const attemptLimit = job.opts?.attempts ?? maxAttempts;
+      const exhausted =
+        token &&
+        (retryAt ? job.attemptsStarted >= attemptLimit : job.attemptsMade + 1 >= attemptLimit);
+      const retryOutsideWindow =
+        retryAt !== undefined && runDeadline !== undefined && retryAt >= runDeadline.getTime();
+      const permanent =
+        (error instanceof CollectionError && !error.retryable) || retryOutsideWindow;
+      if (retryAt && retryAt > Date.now() && token && jobToken && !exhausted && !permanent) {
+        await job.moveToDelayed(retryAt, jobToken);
+        throw new DelayedError();
+      }
       if (permanent || exhausted) {
         try {
           await sourceLogRepository.finalizeWindow(sourceId, collectionRunId, scheduledAt, {
             status: "failed",
             code,
             requiresMissingManifest: true,
+            ...(retryAt ? { retryNotBefore: new Date(retryAt) } : {}),
           });
         } catch {
           throw new Error("collection_finalization_failed");

@@ -10,7 +10,7 @@ import {
 
 export interface JobRecord extends Omit<
   DiscoveredJobInput,
-  "companyId" | "sourceId" | "observedAt" | "publishedAt"
+  "companyId" | "sourceId" | "observedAt" | "publishedAt" | "providerUpdatedAt"
 > {
   companyId: Types.ObjectId;
   sourceId: Types.ObjectId;
@@ -18,6 +18,7 @@ export interface JobRecord extends Omit<
   workMode: NonNullable<DiscoveredJobInput["workMode"]>;
   skills: string[];
   publishedAt?: Date;
+  providerUpdatedAt?: Date;
   discoveredAt: Date;
   firstSeenAt: Date;
   lastSeenAt: Date;
@@ -70,6 +71,19 @@ const sourceMetadataSchema = new Schema(
     requisitionId: { type: String, trim: true, maxlength: 180 },
     jobCode: { type: String, trim: true, maxlength: 180 },
     locationId: { type: String, trim: true, maxlength: 180 },
+    offices: {
+      type: [
+        new Schema(
+          {
+            id: { type: String, required: true, maxlength: 180 },
+            name: { type: String, required: true, maxlength: 180 },
+            location: { type: String, maxlength: 300 },
+          },
+          { _id: false, strict: "throw" },
+        ),
+      ],
+      default: undefined,
+    },
   },
   { _id: false, strict: "throw" },
 );
@@ -116,6 +130,7 @@ const jobSchema = new Schema<JobRecord>(
     applyUrl: { type: String, trim: true, maxlength: 2048, validate: httpUrlValidator },
     contentHash: { type: String, trim: true, maxlength: 256 },
     publishedAt: Date,
+    providerUpdatedAt: Date,
     discoveredAt: { type: Date, required: true, default: Date.now },
     firstSeenAt: { type: Date, required: true, default: Date.now },
     lastSeenAt: { type: Date, required: true, default: Date.now },

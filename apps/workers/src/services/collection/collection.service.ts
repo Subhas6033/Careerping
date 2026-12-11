@@ -5,7 +5,12 @@ import {
   type CollectionPayload,
   type ProcessingProducer,
 } from "@careerping/queues";
-import { MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_JOBS, type SourceDto } from "@careerping/shared";
+import {
+  MAX_SNAPSHOT_BYTES,
+  MAX_SNAPSHOT_CHUNK_JOBS,
+  MAX_SNAPSHOT_JOBS,
+  type SourceDto,
+} from "@careerping/shared";
 
 export const DISPATCH_BATCH_SIZE = 32;
 
@@ -64,25 +69,26 @@ export async function dispatchProcessing(
   producer: ProcessingProducer,
   previousState?: (index: number) => Promise<string>,
 ) {
-  const run = await sourceLogRepository.getExecution(payload.sourceId, payload.collectionRunId);
-  if (run?.status !== "running" || !run.manifest) return;
-  const { manifest } = run;
-  const observedAt = manifest.observedAt.toISOString();
-  let dispatched = 0;
-  for (const [index, job] of manifest.jobs.entries()) {
-    if (manifest.receipts[index] !== "pending") continue;
-    if (dispatched >= DISPATCH_BATCH_SIZE) break;
+  const batch = await sourceLogRepository.getPendingObservations(
+    payload.sourceId,
+    payload.collectionRunId,
+    previousState ? MAX_SNAPSHOT_CHUNK_JOBS : DISPATCH_BATCH_SIZE,
+  );
+  if (!batch) return;
+  const observedAt = batch.observedAt.toISOString();
+  for (const { index, job } of batch.entries) {
     if (previousState) {
       const state = await previousState(index);
       if (state === "failed" || state === "completed") {
-        await sourceLogRepository.finalizeWindow(
+        const finalized = await sourceLogRepository.finalizeWindow(
           payload.sourceId,
           payload.collectionRunId,
           new Date(payload.scheduledAt),
           { status: "failed", code: "processing_incomplete", pendingIndex: index },
         );
-        return;
+        if (finalized) return;
       }
+      if (state !== "unknown") continue;
     }
     await producer.enqueue(
       processingPayloadSchema.parse({
@@ -96,9 +102,8 @@ export async function dispatchProcessing(
         job: JSON.parse(job),
       }),
     );
-    dispatched += 1;
   }
-  if (dispatched === 0) {
+  if (!batch.entries.length) {
     await sourceLogRepository.finalizeWindow(
       payload.sourceId,
       payload.collectionRunId,

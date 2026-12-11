@@ -1,10 +1,18 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import mongoose from "mongoose";
-import { CollectorRegistry, type Collector } from "@careerping/collectors";
+import {
+  CollectionError,
+  CollectorRegistry,
+  createGreenhouseCollector,
+  type Collector,
+} from "@careerping/collectors";
 import {
   Company,
+  SnapshotChunk,
   Source,
+  SourceLog,
   companyRepository,
   connectDB,
   disconnectDB,
@@ -26,17 +34,44 @@ import {
   type ProcessingPayload,
 } from "@careerping/queues";
 import type { Job } from "bullmq";
+import {
+  DEFAULT_GREENHOUSE_MAX_JOBS,
+  DEFAULT_GREENHOUSE_RESPONSE_BYTES,
+  MAX_GREENHOUSE_RESPONSE_BYTES,
+  MAX_SNAPSHOT_CHUNK_BYTES,
+  MAX_SNAPSHOT_CHUNK_JOBS,
+  MAX_SNAPSHOT_JOBS,
+  greenhouseBoardTokenSchema,
+} from "@careerping/shared";
 import { createQueueClient } from "@careerping/redis";
 import { collectionProcessor } from "../src/processors/collection.processor.js";
 import { processingProcessor } from "../src/processors/processing.processor.js";
 import { createCollectionWorker } from "../src/workers/collection.worker.js";
+import type { ProcessingTimings } from "../src/processors/processing.processor.js";
 import { createProcessingWorker } from "../src/workers/processing.worker.js";
 import { withinDeadline } from "../src/utils/shutdown.js";
+import { z } from "zod";
+import { prepareManifest } from "../src/services/collection/collection.service.js";
 import { scheduleDueCollections } from "../src/schedulers/collection.scheduler.js";
 
 const uri = process.env.TEST_MONGODB_URI;
 const redisUrl = process.env.TEST_REDIS_URL;
-const dbName = `careerping_test_workers_${randomUUID().replaceAll("-", "")}`;
+const fixtureRunTimeout = z.coerce
+  .number()
+  .int()
+  .min(30_000)
+  .max(300_000)
+  .default(90_000)
+  .parse(process.env.TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS);
+const fixtureConcurrency = z.coerce
+  .number()
+  .int()
+  .min(1)
+  .max(4)
+  .default(4)
+  .parse(process.env.TEST_GREENHOUSE_FIXTURE_CONCURRENCY);
+
+const dbName = `careerping_test_w_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
 
 function collectionJob(data: CollectionPayload) {
   return { id: data.collectionRunId, data } as Job<unknown>;
@@ -391,4 +426,773 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
     },
     20_000,
   );
+  it("keeps interrupted chunks invisible and fences abandoned generations", async () => {
+    const source = await withSource();
+    const queues = captureQueues();
+    await scheduleDueCollections(queues.options);
+    const payload = first(queues.collection.values());
+    const sourceObjectId = new mongoose.Types.ObjectId(source.id);
+    const identity = { sourceId: sourceObjectId, runId: payload.collectionRunId };
+    const reserved = await sourceRepository.getCollectionWindow(source.id);
+    if (!reserved?.collectionWindow) throw new Error("Expected reserved source");
+    const scheduledAt = reserved.collectionWindow.scheduledAt;
+    await sourceRepository.beginCollectionWindow(
+      source.id,
+      scheduledAt,
+      new Date(Date.now() + 60_000),
+    );
+    const claim = () =>
+      sourceLogRepository.claimExecution(
+        source.id,
+        payload.collectionRunId,
+        new Date(),
+        new Date(Date.now() + 10_000),
+        3,
+      );
+    const oldToken = await claim();
+    if (!oldToken) throw new Error("Expected collection lease");
+
+    const snapshot = prepareManifest(payload, source, {
+      observedAt: new Date(),
+      completeness: "complete",
+      jobs: Array.from({ length: 300 }, (_, index) => ({
+        externalId: String(index),
+        title: "Fixture",
+        description: String(index).padStart(8500, "x"),
+        sourceId: source.id,
+        companyId: source.companyId,
+      })),
+    });
+    const abort = new AbortController();
+    const original = SnapshotChunk.updateOne.bind(SnapshotChunk);
+    const write = vi.spyOn(SnapshotChunk, "updateOne").mockImplementationOnce((...args) => {
+      const pending = original(...args);
+      abort.abort(new Error("fixture staging interruption"));
+      return pending;
+    });
+    try {
+      await expect(
+        sourceLogRepository.publishManifest(
+          source.id,
+          payload.collectionRunId,
+          oldToken,
+          snapshot,
+          abort.signal,
+        ),
+      ).rejects.toThrow("fixture staging interruption");
+    } finally {
+      write.mockRestore();
+    }
+    expect(await SnapshotChunk.countDocuments({ ...identity, generation: oldToken })).toBe(1);
+    expect(
+      await sourceLogRepository.getPendingObservations(source.id, payload.collectionRunId, 32),
+    ).toBeNull();
+
+    await SourceLog.updateOne(identity, { $set: { executionLeaseUntil: new Date(0) } });
+    const token = await claim();
+    if (!token) throw new Error("Expected replacement collection lease");
+    expect(token).not.toBe(oldToken);
+    await expect(
+      sourceLogRepository.publishManifest(source.id, payload.collectionRunId, oldToken, snapshot),
+    ).resolves.toBe(false);
+    await expect(
+      sourceLogRepository.publishManifest(source.id, payload.collectionRunId, token, snapshot),
+    ).resolves.toBe(true);
+    const execution = await sourceLogRepository.getExecution(source.id, payload.collectionRunId);
+    expect(execution?.manifest).toMatchObject({ generation: token });
+    expect(execution?.manifest?.jobs).toBeUndefined();
+    const chunks = await SnapshotChunk.find({ ...identity, generation: token })
+      .select("-jobs")
+      .sort({ sequence: 1 })
+      .lean();
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0]?.count).toBeLessThan(MAX_SNAPSHOT_CHUNK_JOBS);
+    expect(chunks.reduce((count, chunk) => count + chunk.count, 0)).toBe(300);
+    expect(
+      chunks.every(
+        (chunk) =>
+          chunk.encodedBytes <= MAX_SNAPSHOT_CHUNK_BYTES &&
+          chunk.digest.length === 64 &&
+          chunk.expiresAt > new Date(),
+      ),
+    ).toBe(true);
+    expect(
+      (await SnapshotChunk.collection.indexes()).some(
+        ({ expireAfterSeconds }) => expireAfterSeconds === 0,
+      ),
+    ).toBe(true);
+    expect(
+      await sourceLogRepository.finalizeWindow(source.id, payload.collectionRunId, scheduledAt),
+    ).toBe(false);
+    await sourceRepository.disable(source.id);
+    expect(
+      await sourceLogRepository.finalizeWindow(source.id, payload.collectionRunId, scheduledAt),
+    ).toBe(true);
+    expect(await SnapshotChunk.countDocuments({ ...identity, generation: token })).toBe(0);
+    expect(await SnapshotChunk.countDocuments({ ...identity, generation: oldToken })).toBe(1);
+  });
+
+  it("completes legacy inline manifests without rewriting their queued identities", async () => {
+    const source = await withSource();
+    const queues = captureQueues();
+    await scheduleDueCollections(queues.options);
+    const payload = first(queues.collection.values());
+    const scheduledAt = new Date(payload.scheduledAt);
+    await sourceRepository.beginCollectionWindow(
+      source.id,
+      scheduledAt,
+      new Date(Date.now() + 60_000),
+    );
+    const legacy = prepareManifest(payload, source, {
+      observedAt: new Date(),
+      completeness: "complete",
+      jobs: [
+        { sourceId: source.id, companyId: source.companyId, externalId: "legacy", title: "Legacy" },
+      ],
+    });
+    await SourceLog.updateOne(
+      { sourceId: source.id, runId: payload.collectionRunId },
+      { $set: { manifest: legacy, fetchedCount: 1 } },
+    );
+    await Source.updateOne(
+      { _id: source.id },
+      { $set: { "collectionWindow.reviewAt": new Date(0) } },
+    );
+    await scheduleDueCollections(queues.options);
+    await processingProcessor(processingJob(first(queues.processing.values())));
+    expect(await sourceLogRepository.findByRunId(source.id, payload.collectionRunId)).toMatchObject(
+      { insertedCount: 1, status: "succeeded", snapshotComplete: true },
+    );
+  });
+
+  it.skipIf(!redisUrl)(
+    "collects, repeats, updates and protects jobs through the Greenhouse fixture pipeline",
+    async () => {
+      if (!redisUrl) throw new Error("TEST_REDIS_URL is required");
+      const source = await withSource();
+      let title = "Fixture engineer";
+      let providerUpdate = "2026-01-01T12:00:00Z";
+      let mode: "complete" | "partial" | "failed" = "complete";
+      let retryAt: number | undefined;
+      const requests: number[] = [];
+      const collector = createGreenhouseCollector(
+        {
+          timeoutMs: 5000,
+          maxResponseBytes: 1024,
+          concurrency: 1,
+          requestsPerMinute: 60,
+          maxJobs: 32,
+        },
+        {
+          async read() {
+            requests.push(Date.now());
+            if (requests.length === 1) {
+              retryAt = Date.now() + 1_400;
+              throw new CollectionError("provider_rate_limited", true, retryAt);
+            }
+            const job = {
+              id: 100,
+              internal_job_id: 400,
+              title,
+              updated_at: providerUpdate,
+              absolute_url: "https://example.test/careers?gh_jid=100&utm_source=fixture",
+              offices: [{ id: 5, name: "Fixture office" }],
+            };
+            if (mode === "partial") return { jobs: [], meta: { total: 1 } };
+            if (mode === "failed") return { jobs: [job, job], meta: { total: 2 } };
+            return { jobs: [job], meta: { total: 1 } };
+          },
+        },
+      );
+      await withGreenhousePipeline(redisUrl, collector, async (runNext) => {
+        const first = await runNext(source.id);
+        expect(first).toMatchObject({
+          status: "succeeded",
+          insertedCount: 1,
+          snapshotComplete: true,
+        });
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toBeGreaterThanOrEqual(retryAt ?? Number.MAX_SAFE_INTEGER);
+        const original = await jobRepository.findByExternalId(source.id, "100");
+        expect(original).toMatchObject({
+          title,
+          canonicalUrl: "https://example.test/careers?gh_jid=100",
+        });
+        const runAgain = async () => {
+          await Source.updateOne(
+            { _id: source.id },
+            { $set: { nextCollectionAt: new Date(Date.now() - 1) } },
+          );
+          return runNext(source.id);
+        };
+        providerUpdate = "2026-01-02T12:00:00Z";
+        expect(await runAgain()).toMatchObject({
+          status: "succeeded",
+          unchangedCount: 1,
+          insertedCount: 0,
+        });
+        expect(await jobRepository.findByExternalId(source.id, "100")).toMatchObject({
+          providerUpdatedAt: "2026-01-02T12:00:00.000Z",
+          contentHash: original?.contentHash,
+        });
+        title = "Fixture senior engineer";
+        expect(await runAgain()).toMatchObject({ status: "succeeded", updatedCount: 1 });
+        expect(await jobRepository.findByExternalId(source.id, "100")).toMatchObject({
+          title,
+          firstSeenAt: original?.firstSeenAt,
+          discoveredAt: original?.discoveredAt,
+        });
+        mode = "partial";
+        expect(await runAgain()).toMatchObject({
+          status: "partially_succeeded",
+          snapshotComplete: false,
+        });
+        mode = "failed";
+        expect(await runAgain()).toMatchObject({
+          status: "failed",
+          error: "provider_response_invalid",
+          snapshotComplete: false,
+        });
+        const { items } = await jobRepository.list({ sourceId: source.id });
+        expect(items).toHaveLength(1);
+        expect(items[0]?.status).toBe("active");
+      });
+    },
+    30_000,
+  );
+  it.skipIf(!redisUrl)(
+    "includes queue and receipt progress when a sealed run misses its deadline",
+    async () => {
+      if (!redisUrl) throw new Error("TEST_REDIS_URL is required");
+      const source = await withSource();
+      const collector: Collector = {
+        ...fixture(),
+        async collect(context) {
+          await sleep(900);
+          return fixture().collect(context);
+        },
+      };
+      await Source.updateOne(
+        { _id: source.id },
+        { $set: { nextCollectionAt: new Date(Date.now() + 500) } },
+      );
+      await withGreenhousePipeline(redisUrl, collector, async (runNext) => {
+        const failure = await runNext(source.id, 300, 1000).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(Error);
+        if (!(failure instanceof Error)) throw new Error("Expected fixture timeout");
+        const separator = failure.message.indexOf("Progress ");
+        expect(separator).toBeGreaterThan(0);
+        expect(JSON.parse(failure.message.slice(separator + "Progress ".length))).toMatchObject({
+          event: "timeout",
+          runId: expect.any(String),
+          committed: 0,
+          dispatched: 0,
+          queue: { waiting: 0, active: 0, delayed: 0, failed: 0, completed: 0 },
+        });
+      });
+      await sourceRepository.disable(source.id);
+    },
+  );
+
+  it.skipIf(!redisUrl)(
+    "recovers lost Redis dispatch and repeats a sealed 727-post Greenhouse run",
+    async () => {
+      if (!redisUrl) throw new Error("TEST_REDIS_URL is required");
+      const source = await withSource();
+      const posts = Array.from({ length: 727 }, (_, index) => ({
+        id: index + 1,
+        internal_job_id: index + 1,
+        title: `Fixture ${index}`,
+        updated_at: "2026-01-01T00:00:00Z",
+        absolute_url: `https://example.test/jobs?gh_jid=${index + 1}`,
+        content: "x".repeat(6000),
+      }));
+      expect(
+        Buffer.byteLength(JSON.stringify({ jobs: posts, meta: { total: 727 } })),
+      ).toBeGreaterThan(4 * 1024 * 1024);
+      let fetches = 0;
+      const collector = createGreenhouseCollector(
+        {
+          timeoutMs: 20_000,
+          maxResponseBytes: DEFAULT_GREENHOUSE_RESPONSE_BYTES,
+          concurrency: 1,
+          requestsPerMinute: 60,
+          maxJobs: 1000,
+        },
+        {
+          async read() {
+            fetches++;
+            return { jobs: posts, meta: { total: posts.length } };
+          },
+        },
+      );
+      let activeTransactions = 0;
+      let maximumActiveTransactions = 0;
+      const persist = sourceLogRepository.persistObservationWithStatus.bind(sourceLogRepository);
+      const persistence = vi
+        .spyOn(sourceLogRepository, "persistObservationWithStatus")
+        .mockImplementation(async (...args) => {
+          activeTransactions++;
+          maximumActiveTransactions = Math.max(maximumActiveTransactions, activeTransactions);
+          try {
+            return await persist(...args);
+          } finally {
+            activeTransactions--;
+          }
+        });
+      try {
+        await withGreenhousePipeline(
+          redisUrl,
+          collector,
+          async (runNext) => {
+            const first = await runNext(source.id, fixtureRunTimeout);
+            expect(first).toMatchObject({
+              status: "succeeded",
+              fetchedCount: 727,
+              insertedCount: 727,
+              snapshotComplete: true,
+            });
+            const originals = await listSourceIdentities(source.id, 727);
+            expect(originals.size).toBe(727);
+            await expect
+              .poll(() =>
+                SnapshotChunk.countDocuments({
+                  sourceId: source.id,
+                  runId: first.runId,
+                }),
+              )
+              .toBe(0);
+            await Source.updateOne(
+              { _id: source.id },
+              { $set: { nextCollectionAt: new Date(Date.now() - 1) } },
+            );
+            const repeat = await runNext(source.id, fixtureRunTimeout);
+            expect(repeat).toMatchObject({
+              status: "succeeded",
+              fetchedCount: 727,
+              insertedCount: 0,
+              unchangedCount: 727,
+            });
+            expect(await listSourceIdentities(source.id, 727)).toEqual(originals);
+            expect(fetches).toBe(2);
+            expect(await sourceRepository.findById(source.id)).toMatchObject({
+              status: "healthy",
+              consecutiveFailures: 0,
+            });
+          },
+          {
+            loseFirstDispatch: true,
+            processingConcurrency: fixtureConcurrency,
+            reportProgress: true,
+          },
+        );
+        expect(maximumActiveTransactions).toBe(1);
+      } finally {
+        persistence.mockRestore();
+      }
+    },
+    fixtureRunTimeout * 2 + 20_000,
+  );
 });
+
+type RunLog = NonNullable<Awaited<ReturnType<typeof sourceLogRepository.findByRunId>>>;
+
+const timingKeys = [
+  "manifestLookupMs",
+  "jobUpsertMs",
+  "receiptAndCounterMs",
+  "transactionMs",
+] as const;
+
+function newTimingSummary() {
+  return {
+    samples: 0,
+    attempts: 0,
+    finalizationSamples: 0,
+    finalizationMs: 0,
+    totals: { manifestLookupMs: 0, jobUpsertMs: 0, receiptAndCounterMs: 0, transactionMs: 0 },
+  };
+}
+type TimingSummary = ReturnType<typeof newTimingSummary>;
+
+function accumulateTimings(summary: TimingSummary, sample: ProcessingTimings) {
+  summary.samples++;
+  summary.attempts += sample.transactionAttempts;
+  if (sample.finalizationMs !== undefined) {
+    summary.finalizationSamples++;
+    summary.finalizationMs += sample.finalizationMs;
+  }
+  for (const key of timingKeys) summary.totals[key] += sample[key];
+}
+
+function timingSummary(summary: TimingSummary) {
+  return {
+    samples: summary.samples,
+    transactionAttempts: summary.attempts,
+    transactionRetries: Math.max(0, summary.attempts - summary.samples),
+    averageMs: Object.fromEntries(
+      timingKeys.map((key) => [
+        key,
+        summary.samples ? Math.round(summary.totals[key] / summary.samples) : null,
+      ]),
+    ),
+    averageFinalizationMs: summary.finalizationSamples
+      ? Math.round(summary.finalizationMs / summary.finalizationSamples)
+      : null,
+  };
+}
+
+async function withGreenhousePipeline(
+  url: string,
+  collector: Collector,
+  exercise: (
+    runNext: (sourceId: string, timeout?: number, pollingBudgetMs?: number) => Promise<RunLog>,
+  ) => Promise<void>,
+  { loseFirstDispatch = false, processingConcurrency = 2, reportProgress = false } = {},
+) {
+  const prefix = `careerping-test-greenhouse-${randomUUID()}`;
+  const producer = createQueueClient(url, "producer");
+  const consumer = createQueueClient(url, "worker");
+  const policy = { attempts: 2, backoffMs: 1000, retentionCount: 100, retentionSeconds: 3600 };
+  const collection = createCollectionQueue(queueOptions(producer, prefix, policy));
+  const processing = createProcessingQueue(queueOptions(producer, prefix, policy));
+  for (const queue of [collection, processing]) queue.on("error", () => {});
+  const workerOptions = { connection: consumer, prefix, concurrency: 1 };
+  let activeRun: { id: string; dispatched: Set<number>; samples: TimingSummary } | undefined;
+  const processingQueueProducer = processingProducer(processing);
+  const trackedProducer = {
+    async enqueue(payload: ProcessingPayload) {
+      await processingQueueProducer.enqueue(payload);
+      if (activeRun?.id === payload.collectionRunId) activeRun.dispatched.add(payload.index);
+    },
+  };
+  const collectionWorker = createCollectionWorker(
+    new CollectorRegistry([collector]),
+    trackedProducer,
+    workerOptions,
+    policy.attempts,
+  );
+  const processingWorker = createProcessingWorker(
+    { ...workerOptions, concurrency: processingConcurrency },
+    (sample, runId) => {
+      if (activeRun?.id === runId) accumulateTimings(activeRun.samples, sample);
+    },
+  );
+  let lastFailure: { jobId?: string; attemptsMade?: number; code: string } | undefined;
+  processingWorker.on("failed", (job, error) => {
+    const code = [
+      "processing_operation_failed",
+      "invalid_processing_payload",
+      "invalid_processing_identity",
+      "processing_manifest_mismatch",
+    ].includes(error.message)
+      ? error.message
+      : "processing_worker_error";
+    lastFailure = { jobId: job?.id, attemptsMade: job?.attemptsMade, code };
+  });
+  let failed = false;
+  try {
+    await withinDeadline(
+      Promise.all([
+        collection.waitUntilReady(),
+        processing.waitUntilReady(),
+        collectionWorker.waitUntilReady(),
+        processingWorker.waitUntilReady(),
+      ]),
+      10_000,
+    );
+    if (loseFirstDispatch) await processingWorker.pause();
+    const scheduler = {
+      intervalMs: 1000,
+      batchSize: 5,
+      collection: collectionProducer(collection),
+      processing: trackedProducer,
+      collectionState: (id: string) => collection.getJobState(id),
+      processingState: (id: string) => processing.getJobState(id),
+    };
+    await exercise(async (sourceId, timeout = 12_000, pollingBudgetMs = 0) => {
+      const source = await sourceRepository.findById(sourceId);
+      if (!source?.nextCollectionAt) throw new Error("Missing scheduled source");
+      const dueAt = new Date(source.nextCollectionAt);
+      const untilDue = Math.max(0, dueAt.getTime() - Date.now());
+      if (untilDue > pollingBudgetMs)
+        throw new Error("Source is due outside the configured polling budget");
+      if (untilDue) await sleep(untilDue);
+      const runId = collectionWindowId(sourceId, dueAt);
+      const run = { id: runId, dispatched: new Set<number>(), samples: newTimingSummary() };
+      activeRun = run;
+      lastFailure = undefined;
+      const started = performance.now();
+      let lastProgress: Awaited<ReturnType<typeof sourceLogRepository.getProcessingProgress>> =
+        null;
+      let lastQueue: Awaited<ReturnType<typeof processing.getJobCounts>> | undefined;
+      let deadline: string | undefined;
+      let sampleInFlight = false;
+      const capture = async (
+        event: "progress" | "terminal" | "timeout" | "dispatch_setup_failed",
+      ) => {
+        const [progress, queue, window] = await Promise.allSettled([
+          withinDeadline(sourceLogRepository.getProcessingProgress(sourceId, runId), 2500),
+          withinDeadline(
+            processing.getJobCounts("waiting", "active", "delayed", "failed", "completed"),
+            2500,
+          ),
+          withinDeadline(sourceRepository.getCollectionWindow(sourceId), 2500),
+        ]);
+        if (progress.status === "fulfilled") lastProgress = progress.value;
+        if (queue.status === "fulfilled") lastQueue = queue.value;
+        if (window.status === "fulfilled" && window.value?.collectionWindow?.deadline) {
+          deadline = window.value.collectionWindow.deadline.toISOString();
+        }
+        const elapsedMs = Math.round(performance.now() - started);
+        const snapshot = {
+          event,
+          runId,
+          elapsedMs,
+          executionDeadline: deadline,
+          expected: null,
+          sealedManifestCount: null,
+          committed: 0,
+          remaining: null,
+          ...lastProgress,
+          status: lastProgress?.status ?? "awaiting_run",
+          dispatched: run.dispatched.size,
+          queue: lastQueue,
+          lastFailure,
+          receiptsPerSecond: elapsedMs
+            ? Math.round(((lastProgress?.committed ?? 0) * 100_000) / elapsedMs) / 100
+            : 0,
+          timings: timingSummary(run.samples),
+          unavailable: [progress, queue, window].filter((result) => result.status === "rejected")
+            .length,
+        };
+        if (reportProgress) process.stdout.write(JSON.stringify(snapshot) + "\n");
+        return snapshot;
+      };
+      const timer = reportProgress
+        ? setInterval(() => {
+            if (sampleInFlight) return;
+            sampleInFlight = true;
+            void capture("progress").finally(() => {
+              sampleInFlight = false;
+            });
+          }, 10_000)
+        : undefined;
+      let dispatchSetup = loseFirstDispatch;
+      try {
+        if (loseFirstDispatch) {
+          await scheduleDueCollections(scheduler);
+          await expect
+            .poll(() => collection.getJobState(runId), { timeout: 20_000 })
+            .toBe("completed");
+          expect(await SnapshotChunk.countDocuments({ sourceId, runId })).toBeGreaterThan(1);
+          const processingId = processingJobId(runId, 0);
+          expect(await processing.getJobState(processingId)).toBe("waiting");
+          expect(await processing.remove(processingId)).toBe(1);
+          expect(await processing.getJobState(processingId)).toBe("unknown");
+          expect(await sourceLogRepository.findByRunId(sourceId, runId)).toMatchObject({
+            status: "running",
+            insertedCount: 0,
+            snapshotComplete: false,
+          });
+          processingWorker.resume();
+          loseFirstDispatch = false;
+          dispatchSetup = false;
+        }
+        let log: RunLog | null = null;
+        await vi.waitFor(
+          async () => {
+            await scheduleDueCollections(scheduler);
+            log = await sourceLogRepository.findByRunId(sourceId, runId);
+            if (!log || log.status === "running") throw new Error("Collection did not finalize");
+          },
+          { timeout, interval: timeout > 20_000 ? 2000 : 200 },
+        );
+        if (!log) throw new Error("Collection run missing");
+        clearInterval(timer);
+        if (reportProgress) await capture("terminal");
+        return log;
+      } catch {
+        clearInterval(timer);
+        const progress = await capture(dispatchSetup ? "dispatch_setup_failed" : "timeout");
+        const message = dispatchSetup
+          ? "Fixture dispatch setup failed"
+          : `Collection did not finalize within ${timeout} ms`;
+        throw new Error(`${message}. Progress ${JSON.stringify(progress)}`);
+      } finally {
+        clearInterval(timer);
+        activeRun = undefined;
+      }
+    });
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try {
+      await Promise.all([collectionWorker.close(), processingWorker.close()]);
+      const cleanup = await Promise.allSettled([
+        collection.obliterate({ force: true }),
+        processing.obliterate({ force: true }),
+      ]);
+      await Promise.all([collection.close(), processing.close()]);
+      if (cleanup.some((result) => result.status === "rejected"))
+        throw new Error("Redis prefix cleanup failed");
+    } catch {
+      if (!failed) throw new Error("Isolated queue cleanup failed");
+      console.warn("Isolated queue cleanup failed after a collection error");
+    } finally {
+      producer.disconnect();
+      consumer.disconnect();
+    }
+  }
+}
+
+async function listSourceIdentities(sourceId: string, maxJobs: number) {
+  const seen = new Map<string, { id: string; firstSeenAt: string; discoveredAt: string }>();
+  let cursor: string | undefined;
+  for (let page = 0; page <= Math.ceil(maxJobs / 100); page++) {
+    const { items, nextCursor } = await jobRepository.list({ sourceId, limit: 100, cursor });
+    for (const job of items) {
+      expect(seen.has(job.externalId)).toBe(false);
+      seen.set(job.externalId, {
+        id: job.id,
+        firstSeenAt: job.firstSeenAt,
+        discoveredAt: job.discoveredAt,
+      });
+    }
+    expect(seen.size).toBeLessThanOrEqual(maxJobs);
+    if (!nextCursor) return seen;
+    cursor = nextCursor;
+  }
+  throw new Error("Persisted jobs exceeded the expected isolation bound");
+}
+
+it.skipIf(process.env.GREENHOUSE_LIVE_SMOKE_AUTHORIZED !== "true")(
+  "authorized Greenhouse live smoke",
+  async () => {
+    const board = greenhouseBoardTokenSchema.safeParse(process.env.GREENHOUSE_BOARD_TOKEN);
+    const companySlug = process.env.GREENHOUSE_COMPANY_SLUG;
+    const companyName = process.env.GREENHOUSE_COMPANY_NAME;
+    const devUri = process.env.DEV_MONGODB_URI;
+    const redis = process.env.GREENHOUSE_SMOKE_REDIS_URL;
+    if (
+      !board.success ||
+      board.data === "development-fixture-board" ||
+      !companySlug ||
+      !companyName ||
+      !devUri ||
+      !redis
+    ) {
+      throw new Error(
+        "Live smoke requires board, company slug and name, DEV_MONGODB_URI, and GREENHOUSE_SMOKE_REDIS_URL",
+      );
+    }
+    if (!/^careerping_dev(?:_[a-z0-9_-]+)?$/i.test(new URL(devUri).pathname.slice(1))) {
+      throw new Error("Live smoke DEV_MONGODB_URI must name a dedicated careerping_dev database");
+    }
+    const limits = z
+      .object({
+        GREENHOUSE_SMOKE_MAX_JOBS: z.coerce
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_SNAPSHOT_JOBS)
+          .default(DEFAULT_GREENHOUSE_MAX_JOBS),
+        GREENHOUSE_SMOKE_MAX_RESPONSE_BYTES: z.coerce
+          .number()
+          .int()
+          .min(1024)
+          .max(MAX_GREENHOUSE_RESPONSE_BYTES)
+          .default(DEFAULT_GREENHOUSE_RESPONSE_BYTES),
+        GREENHOUSE_SMOKE_POLL_SECONDS: z.coerce.number().int().min(60).max(300).default(120),
+        GREENHOUSE_SMOKE_RUN_TIMEOUT_MS: z.coerce
+          .number()
+          .int()
+          .min(120_000)
+          .max(600_000)
+          .default(600_000),
+      })
+      .safeParse(process.env);
+    if (!limits.success) throw new Error("Invalid smoke limits");
+    const options = limits.data;
+    let failed = false;
+    const isolation = `careerping_dev_smoke_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    try {
+      await connectDB(mongoUriForDatabase(devUri, isolation));
+      if (mongoose.connection.name !== isolation)
+        throw new Error("Live smoke database isolation failed");
+      await initializeCoreIndexes();
+      const company = await companyRepository.create({ slug: companySlug, name: companyName });
+      const source = await sourceRepository.create({
+        companyId: company.id,
+        provider: "greenhouse",
+        externalKey: board.data,
+        pollingIntervalSeconds: options.GREENHOUSE_SMOKE_POLL_SECONDS,
+        isEnabled: false,
+      });
+      await sourceRepository.enable(source.id);
+      const collector = createGreenhouseCollector({
+        timeoutMs: 12_000,
+        maxResponseBytes: options.GREENHOUSE_SMOKE_MAX_RESPONSE_BYTES,
+        concurrency: 1,
+        requestsPerMinute: 1,
+        maxJobs: options.GREENHOUSE_SMOKE_MAX_JOBS,
+      });
+      await withGreenhousePipeline(
+        redis,
+        collector,
+        async (runNext) => {
+          let prior: Awaited<ReturnType<typeof listSourceIdentities>> = new Map();
+          for (let poll = 1; poll <= 2; poll++) {
+            const log = await runNext(
+              source.id,
+              options.GREENHOUSE_SMOKE_RUN_TIMEOUT_MS,
+              options.GREENHOUSE_SMOKE_POLL_SECONDS * 1000,
+            );
+            const seen = await listSourceIdentities(
+              source.id,
+              options.GREENHOUSE_SMOKE_MAX_JOBS * 2,
+            );
+            console.info(
+              JSON.stringify({
+                poll,
+                runId: log.runId,
+                status: log.status,
+                complete: log.snapshotComplete,
+                collected: log.fetchedCount,
+                persisted: seen.size,
+                inserted: log.insertedCount,
+                updated: log.updatedCount,
+                unchanged: log.unchangedCount,
+                stale: log.staleCount ?? 0,
+                failed: log.failedCount,
+                error: log.error,
+              }),
+            );
+            expect(log).toMatchObject({ status: "succeeded", snapshotComplete: true });
+            expect(seen.size).toBe(prior.size + log.insertedCount);
+            for (const [id, identity] of prior) expect(seen.get(id)).toEqual(identity);
+            prior = seen;
+          }
+        },
+        { reportProgress: true },
+      );
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      try {
+        try {
+          if (mongoose.connection.name === isolation && mongoose.connection.readyState === 1)
+            await mongoose.connection.dropDatabase();
+        } finally {
+          await disconnectDB();
+        }
+      } catch {
+        if (!failed) throw new Error("Isolated smoke database cleanup failed");
+        console.warn("Isolated smoke database cleanup failed after a collection error");
+      }
+    }
+  },
+  1_560_000,
+);

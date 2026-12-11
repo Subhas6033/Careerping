@@ -60,7 +60,7 @@ Expected historical results: 21/21 typecheck tasks, 12/12 build tasks. Counts ma
 - Missing process types: check Node types in NodeNext configs.
 - Never run `docker compose down -v` or reset-db against a shared database unless explicitly intended and backed up.
 
-## Phase 2 worker service
+## Collection worker service
 
 From the repository root, start the existing loopback Redis service, build the worker and its dependencies, and start the service.
 
@@ -70,7 +70,7 @@ pnpm exec turbo run build --filter=@careerping/workers
 pnpm --filter @careerping/workers start
 ```
 
-Set `MONGODB_URI` and `REDIS_URL` in the worker environment or its local `.env`. The example lists all role flags. Roles default to disabled. With the production registry empty, active collection workers report unsupported providers for enabled sources. Keep the scheduler disabled on databases with sources you are not testing until an authorized adapter is registered.
+Set `MONGODB_URI` and `REDIS_URL` in the worker environment or its local `.env`. The example lists all role flags. Roles default to disabled. Greenhouse is registered. Use only enabled sources with explicit authorization and a dedicated database when testing.
 
 To run integration tests, supply a private Redis URL and a dedicated, transaction-capable MongoDB test URI with a database name such as `careerping_test`.
 
@@ -81,3 +81,49 @@ pnpm exec turbo run test --force
 ```
 
 Redis cleanup is restricted to each run's unique BullMQ prefix. MongoDB tests derive unique database names and never use the application URI.
+
+## Register an authorized Greenhouse board
+
+Use an existing company in the dedicated development database, identified by its slug. Set `DEV_MONGODB_URI` securely to a transaction-capable `careerping_dev` or `careerping_dev_*` database. Supply the authorized board token and company slug in the environment.
+
+```bash
+pnpm exec turbo run build --filter=@careerping/workers
+NODE_ENV=development GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev register-greenhouse
+NODE_ENV=development pnpm --filter @careerping/database seed:dev inspect-greenhouse
+NODE_ENV=development GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev enable-greenhouse
+```
+
+Registration creates a disabled source with a five-minute poll interval. Re-registering returns the existing source without changing its enablement. Inspect prints its ID, enablement, polling and health fields. Set the worker `MONGODB_URI` to that same development database and `REDIS_URL` to the private Redis service. Run the roles together for local collection, or configure them independently using the environment example.
+
+```bash
+docker compose up -d redis
+COLLECTION_SCHEDULER_ENABLED=true COLLECTION_WORKER_ENABLED=true PROCESSING_WORKER_ENABLED=true pnpm --filter @careerping/workers start
+NODE_ENV=development pnpm --filter @careerping/database seed:dev disable-greenhouse
+```
+
+## Opt-in live Greenhouse smoke
+
+Obtain permission to poll the board and store its job data. Supply `GREENHOUSE_BOARD_TOKEN`, `GREENHOUSE_COMPANY_SLUG`, `GREENHOUSE_COMPANY_NAME`, `DEV_MONGODB_URI`, and `GREENHOUSE_SMOKE_REDIS_URL` in the shell. The same development MongoDB naming restriction applies. The smoke test derives a fresh database and Redis prefix and cleans up both. It polls the supplied board twice, 120 seconds apart by default, and supports up to 1,500 provider records by default. Set the documented smoke limits within the approved rate and board size. The real scheduler advances dispatch beyond the initial batch. It prints actual run IDs, completion states, collected and persisted counts, and processing outcomes. It also checks unique IDs and first-seen stability.
+
+```bash
+pnpm exec turbo run build --filter=@careerping/workers
+GREENHOUSE_LIVE_SMOKE_AUTHORIZED=true pnpm --filter @careerping/workers exec vitest run tests/collection.integration.test.ts -t 'authorized Greenhouse live smoke'
+```
+
+Regular tests use deterministic Greenhouse responses. Set `TEST_REDIS_URL` and `TEST_MONGODB_URI` explicitly to exercise real queue and database integration. The live case is skipped unless explicitly authorized.
+
+
+### Diagnose a large-board timeout
+
+Use both explicit isolated-service variables. Setting only TEST_REDIS_URL skips the MongoDB fixture suite.
+
+```bash
+export TEST_REDIS_URL=redis://127.0.0.1:6380
+# Set TEST_MONGODB_URI securely to a replica-set URI naming careerping_test or careerping_test_*.
+pnpm exec turbo run build --filter=@careerping/workers
+pnpm --filter @careerping/workers exec vitest run tests/collection.integration.test.ts -t 'recovers lost Redis dispatch and repeats a sealed 727-post Greenhouse run'
+```
+
+For controlled latency experiments, the direct Vitest command accepts TEST_GREENHOUSE_FIXTURE_CONCURRENCY from 1 to 4 and TEST_GREENHOUSE_FIXTURE_TIMEOUT_MS from 30,000 to 300,000. The fixture and opt-in live smoke print progress approximately every ten seconds and capture it again before timeout cleanup. Redis completed counts only include retained jobs. The dispatched count tracks unique job indexes accepted by Redis in that run. MongoDB receipts provide the durable count. Timings include retries, and receipt and counter updates are measured together because they share one write.
+
+The live smoke waits for the approved poll separately from its per-run processing budget. Its default is ten minutes, bounded by the documented configuration and the overall test deadline. This budget accommodates the measured delayed-loopback throughput. It does not establish Atlas performance.

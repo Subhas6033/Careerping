@@ -27,6 +27,12 @@ export const workerSchema = z
     QUEUE_RETENTION_SECONDS: integer(3600, 604_800, 86_400),
     WORKER_SHUTDOWN_TIMEOUT_MS: integer(1000, 180_000, 60_000),
 
+    GREENHOUSE_REQUEST_TIMEOUT_MS: integer(1000, 30_000, 12_000),
+    GREENHOUSE_MAX_RESPONSE_BYTES: integer(1024, 32 * 1024 * 1024, 16 * 1024 * 1024),
+    GREENHOUSE_PROVIDER_CONCURRENCY: integer(1, 8, 2),
+    GREENHOUSE_REQUESTS_PER_MINUTE: integer(1, 60, 12),
+    GREENHOUSE_MAX_JOBS: integer(1, 2500, 1500),
+
     MATCHING_CONCURRENCY: z.coerce.number().int().positive().default(5),
 
     NOTIFICATION_CONCURRENCY: z.coerce.number().int().positive().default(5),

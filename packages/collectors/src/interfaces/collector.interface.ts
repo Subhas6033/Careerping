@@ -19,8 +19,7 @@ export interface Collector {
   collect(context: CollectorContext): Promise<CollectionResult>;
 }
 
-// A future transport must enforce provider allowlists, DNS/IP pinning,
-// redirect policy and deadlines before supplying this capability to adapters.
+/** Byte-oriented transport contract for adapters that consume non-JSON formats. */
 export interface AuthorizedProviderTransport {
   read(resource: string, signal: AbortSignal): Promise<Uint8Array>;
 }
@@ -31,12 +30,22 @@ export type CollectionErrorCode =
   | "invalid_snapshot"
   | "provider_unavailable"
   | "collection_interrupted"
-  | "collection_attempts_exhausted";
+  | "collection_attempts_exhausted"
+  | "provider_busy"
+  | "provider_address_rejected"
+  | "provider_redirect_rejected"
+  | "provider_board_not_found"
+  | "provider_rate_limited"
+  | "provider_response_invalid"
+  | "provider_response_too_large"
+  | "provider_timeout"
+  | "snapshot_capacity_exceeded";
 
 export class CollectionError extends Error {
   constructor(
     readonly code: CollectionErrorCode,
     readonly retryable: boolean,
+    readonly retryAt?: number,
   ) {
     super(code);
     this.name = "CollectionError";
