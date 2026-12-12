@@ -163,3 +163,59 @@ Update this file after each verified milestone. Record evidence, not estimated p
 The only added path relative to the API merge is `apps/web/tests/jobs.test.tsx`, restored from `175e193`. Publication uses existing placeholders and directories.
 
 </details>
+
+## Phase 5.1.3 · Collection and publication runtime · 12 December 2026
+
+The clean starting branch `test/authorized-collection-runtime` matched local `main` and its tracking ref at `eff6f19` (PR #7, resolution `6d9e3e6`). The discovery UI matched `175e193` under `apps/web`. Registration, publication and discovery worked together. No conflict markers or semantic merge regression surfaced.
+
+### Scope and reproduction
+
+See [local development](docs/deployment/local-development.md) for guarded source commands, shared service exports, run summaries, [seeded Chromium checks](docs/deployment/local-development.md#synthetic-discovery-api-data), [operator review](docs/deployment/local-development.md#publication-review) and [forced checks](docs/deployment/local-development.md#verification). The Atlas run used existing local credentials with a dedicated test path, TLS verification, a 600000 ms per-run test budget and private Redis on 6380. The Atlas cluster was shared across isolated databases. API, worker, registration and publication names measured 36, 34, 35 and 35 bytes respectively. Live smoke retains its 35-byte format. No production deadlines or concurrency changed.
+
+No employer collection, storage or redistribution grant was supplied. No real board requests, publication, provider latency or real job counts are claimed. The existing scheduler and both worker roles started together with Express on an isolated development database containing disabled synthetic sources. SIGTERM drained the worker and stopped Express. Actual collection used the existing integration scheduler, BullMQ workers, Greenhouse parser and injected responses in separate databases. The browser used the existing labeled directory seed. These were separate checks.
+
+### Processing evidence
+
+Each large run sealed 727 observations and committed 727 receipts. The first recovered an intentionally removed dispatch. Repeats preserved IDs, first-seen and discovery times and inserted no duplicates. All rows below had zero updates, stale observations, failures and transaction retries. Final processing queue snapshots showed zero waiting, active, delayed and failed jobs. Retention capped completed entries at 100. Queue retry totals were not separately instrumented. Timings include scheduler polling and overlap between isolated suites.
+
+| Environment and pass | Inserted | Unchanged | Elapsed s | Receipts/s | Mean transaction ms | Finalization ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Atlas baseline initial | 727 | 0 | 253.593 | 2.87 | 343 | 578 |
+| Atlas baseline repeat | 0 | 727 | 244.203 | 2.98 | 331 | 333 |
+| Atlas verification initial | 727 | 0 | 327.112 | 2.22 | 443 | 410 |
+| Atlas verification repeat | 0 | 727 | 295.453 | 2.46 | 401 | 392 |
+| MongoDB 8 local replica set initial | 727 | 0 | 14.773 | 49.21 | 17 | 20 |
+| MongoDB 8 local replica set repeat | 0 | 727 | 14.015 | 51.87 | 16 | 13 |
+
+At 90 seconds the baseline had 257 receipts compared with the earlier reported 207. At 60 seconds it had 122 waiting and four active. Network and concurrent load varied. The larger test budget allowed completion without changing production settings.
+
+The single-job queue scenario fetched one on each of three runs, recording one insert, one unchanged and one update in sequence. The initial company and job returned 404. Company approval exposed only the company. A reviewed job returned 200 through unchanged collection. Changed content withdrew it, stale approval failed, and a fresh review restored it. Explicit job and company withdrawals hid the job. Re-enabling a disabled source did not restore the prior approval. The extended test checks eight ordered operator events. Separate server cases covered missing company creation, reuse, stable IDs, board ownership, explicit activation, concurrent writes, dry runs, batch eligibility and audit rollback.
+
+A first observation can represent an older posting. Only validated Greenhouse `first_published` supplies publication time. Missing dates stay unknown, `updated_at` tracks provider changes and recent discovery uses `discoveredAt`. The browser rendered separate UTC dates for the October posting discovered in November.
+
+### Express and Next.js
+
+One loopback sample against Atlas returned HTTP 200 for every route below. Times are single client observations including body reads.
+
+| GET under /api/v1 | Result | ms |
+|---|---|---:|
+| /health | healthy response | 41 |
+| /jobs | 6 | 70 |
+| /jobs/recent | 6 | 63 |
+| /jobs/search?q=Platform | 2 | 78 |
+| /jobs/:jobId | 1 | 58 |
+| /companies | 2 | 62 |
+| /companies/:companyId | 1 | 58 |
+| /companies/:companyId/jobs | 3 | 114 |
+
+Six oldest-first one-item cursor pages yielded six unique IDs. Private and expired fixture titles and internal review fields were absent. Chromium rendered dashboard, job and company lists and both detail pages at 1440 and 390 px. Connected checks included associations, description, Bengaluru, remote full-time work, fixture labels, suppressed application links, timestamps, search, empty results, mobile filtering, sorting and theme switching. The six intercepted cases separately exercised cursor navigation, loading, retry, invalid cursors, external link safety and themes. The two opt-in tests use unmodified pages.
+
+### Verification and cleanup
+
+Forced lint completed 12/12 tasks, typecheck 21/21 and build 12/12 with 41 static pages. Both forced Atlas test invocations completed 12/12 tasks each. The final run passed 186 tests (8 web, 77 server, 101 worker) with one opt-in live smoke skipped. Playwright passed six intercepted and two Express cases. Git whitespace and conflict-marker checks were clean.
+
+The final check found no API, registration or publication test databases and no test queue keys. One worker database contained 17 logs with no matching run IDs from this session and was left untouched. The temporary Redis process stopped.
+
+Local targeted integration ran 46 server and 23 worker tests successfully. The live smoke was skipped. The temporary replica set stopped. The disposable browser database initially retained an empty jobs collection after a Mongoose cleanup connection. A native client verified its exact name and empty contents, removed it and confirmed absence. Avoid initializing models in standalone cleanup clients. Keep the suites’ exact identity guards and finally blocks.
+
+Next milestone is candidate discovery from permitted inputs. Keep candidates disabled pending ownership and permission checks. Real collection still requires board-specific collection and storage permission. Public release requires independent redistribution permission and reviewed content.

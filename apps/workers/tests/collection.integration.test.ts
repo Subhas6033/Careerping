@@ -1222,17 +1222,29 @@ it.skipIf(!uri || !redisUrl)(
         },
       );
       await withGreenhousePipeline(redisUrl, collector, async (runNext) => {
-        const run = async () => {
+        const run = async (outcome: "inserted" | "unchanged" | "updated") => {
           await Source.updateOne(
             { _id: sourceId },
             { $set: { nextCollectionAt: new Date(Date.now() - 50) } },
           );
-          expect((await runNext(sourceId)).status).toBe("succeeded");
+          const log = await runNext(sourceId);
+          expect(log).toMatchObject({
+            status: "succeeded",
+            fetchedCount: 1,
+            insertedCount: Number(outcome === "inserted"),
+            unchangedCount: Number(outcome === "unchanged"),
+            updatedCount: Number(outcome === "updated"),
+            failedCount: 0,
+          });
+          expect(log.staleCount ?? 0).toBe(0);
         };
-        await run();
+        await run("inserted");
         const job = await jobRepository.findByExternalId(sourceId, "11");
         if (!job) throw new Error("Missing fixture job");
+        expect(job.publishedAt).toBeUndefined();
         const path = "jobs/" + job.id;
+        const companyPath = "companies/" + companyId;
+        expect(await status(companyPath)).toBe(404);
         expect(await status(path)).toBe(404);
         await command("approve-company", await inspect("company", companyId));
         expect(await status("companies/" + companyId)).toBe(200);
@@ -1240,11 +1252,17 @@ it.skipIf(!uri || !redisUrl)(
         const first = await inspect("job", job.id);
         await command("approve-job", first);
         expect(await status(path)).toBe(200);
-        await run();
+        await run("unchanged");
         expect(await status(path)).toBe(200);
         expect(await AuditLog.countDocuments({ targetId: job.id })).toBe(1);
         title = "Synthetic Engineer Revised";
-        await run();
+        await run("updated");
+        expect(await jobRepository.findByExternalId(sourceId, "11")).toMatchObject({
+          id: job.id,
+          firstSeenAt: job.firstSeenAt,
+          discoveredAt: job.discoveredAt,
+          title,
+        });
         expect(await status(path)).toBe(404);
         await expect(command("approve-job", first)).rejects.toMatchObject({ code: 1 });
         const revised = await inspect("job", job.id);
@@ -1253,6 +1271,34 @@ it.skipIf(!uri || !redisUrl)(
         expect(await status(path)).toBe(200);
         await command("revoke-job", revised);
         expect(await status(path)).toBe(404);
+
+        await command("approve-job", await inspect("job", job.id));
+        expect(await status(path)).toBe(200);
+        await command("revoke-company", await inspect("company", companyId));
+        expect(await status(companyPath)).toBe(404);
+        expect(await status(path)).toBe(404);
+        await command("approve-company", await inspect("company", companyId));
+        expect(await status(path)).toBe(404);
+        const last = await inspect("job", job.id);
+        await command("approve-job", last);
+        expect(await status(path)).toBe(200);
+        await command("disable-greenhouse");
+        expect(await status(path)).toBe(404);
+        await command("enable-greenhouse");
+        expect(await status(path)).toBe(404);
+        await expect(command("approve-job", last)).rejects.toMatchObject({ code: 1 });
+
+        const history = await AuditLog.find().sort({ occurredAt: 1 }).lean();
+        expect(history.map(({ target, action }) => [target, action])).toEqual([
+          ["company", "approve"],
+          ["job", "approve"],
+          ["job", "approve"],
+          ["job", "revoke"],
+          ["job", "approve"],
+          ["company", "revoke"],
+          ["company", "approve"],
+          ["job", "approve"],
+        ]);
       });
     } finally {
       server.close();
