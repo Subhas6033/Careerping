@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test as base, type Page } from "@playwright/test";
 
 const company = {
   id: "64b7eaad904a5d23e342fe03", slug: "example-studio", name: "Example Studio",
@@ -59,8 +59,11 @@ async function mockApi(page: Page) {
   });
 }
 
-test.beforeEach(async ({ page }) => {
-  await mockApi(page);
+const test = base.extend({
+  page: async ({ page }, runTest) => {
+    await mockApi(page);
+    await runTest(page);
+  },
 });
 
 test("browses a bounded cursor page and resets it on search, with browser history", async ({ page }) => {
@@ -159,3 +162,40 @@ test("announces loading and retries a temporary transport failure", async ({ pag
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("link", { name: job.title })).toBeVisible();
 });
+
+// Use the unmodified Playwright page so route fixtures cannot satisfy these assertions.
+if (process.env.TEST_SEEDED_API === "true") {
+  for (const width of [1440, 390]) {
+    base(`seeded Express discovery at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      const api = "http://localhost:5000/api/v1";
+      const title = "Synthetic Platform Engineer";
+      const response = page.waitForResponse((r) => r.url().split("?")[0] === api + "/jobs");
+      await page.goto("/jobs");
+      expect((await response).status()).toBe(200);
+      await expect(page.getByRole("link", { name: title })).toHaveCount(2);
+      const search = page.waitForResponse((r) => r.url().startsWith(api + "/jobs/search?"));
+      await page.getByRole("searchbox", { name: "Search jobs" }).fill("Platform");
+      expect((await search).status()).toBe(200);
+      await expect(page.getByText("Synthetic Product Designer")).toHaveCount(0);
+      await page.getByRole("link", { name: title }).first().click();
+      const article = page.locator("article");
+      await expect(article.getByRole("heading", { name: title })).toBeVisible();
+      await expect(article).toContainText("Synthetic fixture");
+      await expect(article).toContainText("No real opening.");
+      await expect(article).toContainText("Bengaluru");
+      await expect(article).toContainText("Remote");
+      await expect(article).toContainText("Full time");
+      await expect(article.locator("time")).toHaveCount(2);
+      await expect(article.locator('a[target="_blank"]')).toHaveCount(0);
+      const companyLink = article.locator('a[href^="/companies/"]');
+      const companyName = await companyLink.innerText();
+      await companyLink.click();
+      await expect(page.getByRole("link", { name: title })).toHaveCount(1);
+      await page.goto("/companies");
+      await expect(page.getByText(companyName, { exact: true }).first()).toBeVisible();
+      await page.goto("/dashboard");
+      await expect(page.getByRole("link", { name: title }).first()).toBeVisible();
+    });
+  }
+}

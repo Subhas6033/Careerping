@@ -125,7 +125,7 @@ Once authorized to begin polling, enable the source explicitly. Use a dedicated 
 ```bash
 docker compose up -d redis
 export REDIS_URL=redis://127.0.0.1:6380
-export MONGODB_URI="$DEV_MONGODB_URI"
+export MONGODB_URI="${DEV_MONGODB_URI:?Load the validated development URI first}"
 GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev enable-greenhouse
 
 # Worker terminal
@@ -138,22 +138,33 @@ CLIENT_URL=http://localhost:3000 PORT=5000 pnpm --filter @careerping/server star
 NEXT_PUBLIC_API_URL=http://localhost:5000/api/v1 pnpm --filter @careerping/web dev
 ```
 
-Use the IDs from `inspect-greenhouse` to compare stored counts and public visibility. The MongoDB query returns counts only.
+The service schemas reject an empty URI. An empty shell variable takes precedence over dotenv, so keep the required expansion above in each service shell. Keep the application database `careerping` separate. The persistent worker uses a fixed queue prefix, so dedicate its Redis instance to one runtime database.
+
+Use the IDs from `inspect-greenhouse` to compare stored counts and public visibility. The query returns flags and the latest three run summaries. A stored approval can be ineligible after source disablement or company withdrawal. Check the public API for effective visibility.
 
 ```bash
 export SOURCE_ID='<sourceId-from-inspect>'
 export COMPANY_ID='<companyId-from-inspect>'
 pnpm --filter @careerping/database exec node --input-type=module -e '
-  import { connectDB, disconnectDB, Job, mongoUriForDatabase } from "@careerping/database";
+  import { connectDB, disconnectDB, Job, SourceLog, mongoUriForDatabase } from "@careerping/database";
   try {
     const uri = process.env.DEV_MONGODB_URI;
-    const name = new URL(uri).pathname.slice(1);
+    const url = new URL(uri);
+    const name = url.pathname.slice(1);
+    for (const [key, value] of url.searchParams) {
+      if (key.toLowerCase() === "dbname" && value !== name) throw new Error();
+    }
+    if (!/^[a-f0-9]{24}$/i.test(process.env.SOURCE_ID ?? "")) throw new Error();
     if (!/^careerping_dev(?:_[a-z0-9_-]+)?$/i.test(name)) throw new Error();
     const connection = await connectDB(mongoUriForDatabase(uri, name));
     if (connection.name !== name) throw new Error();
     const filter = { sourceId: process.env.SOURCE_ID };
     console.log({ storedJobs: await Job.countDocuments(filter),
-      approvedActiveJobs: await Job.countDocuments({ ...filter, isPublic: true, status: "active" }) });
+      privateJobs: await Job.countDocuments({ ...filter, isPublic: false }),
+      flaggedActiveJobs: await Job.countDocuments({ ...filter, isPublic: true, status: "active" }),
+      runs: await SourceLog.find(filter).sort({ startedAt: -1 }).limit(3)
+        .select("-_id status startedAt completedAt snapshotComplete fetchedCount insertedCount updatedCount unchangedCount staleCount failedCount")
+        .lean() });
   } catch {
     console.error("Could not count jobs in the dedicated development database");
     process.exitCode = 1;
@@ -213,13 +224,28 @@ Choose a dedicated development database named `careerping_dev` or `careerping_de
 
 ```bash
 docker compose up -d redis
-pnpm exec turbo run build --filter=@careerping/server
+export MONGODB_URI="${DEV_MONGODB_URI:?Load the validated development URI first}"
+export NEXT_PUBLIC_API_URL=http://localhost:5000/api/v1
+pnpm exec turbo run build --filter=@careerping/server --filter=@careerping/web --filter=@careerping/workers
 NODE_ENV=development pnpm --filter @careerping/database seed:dev
 
 export CLIENT_URL=http://localhost:3000
 export REDIS_URL=redis://127.0.0.1:6380
-pnpm --filter @careerping/server start
+PORT=5000 pnpm --filter @careerping/server start
 ```
+
+Use a fresh database containing only the default fixtures. In separate terminals, start the worker with the same guarded exports and three role flags above, then run the following commands. Keep all seeded sources disabled. Queue integration tests supply their own synthetic transport.
+
+```bash
+# Terminal with the compiled frontend
+pnpm --filter @careerping/web start --hostname 127.0.0.1 --port 3000
+
+# Verification terminal
+pnpm --filter @careerping/web exec playwright install chromium --only-shell
+TEST_SEEDED_API=true pnpm --filter @careerping/web exec playwright test tests/e2e/jobs.spec.ts --workers=1
+```
+
+The flag adds two Chromium checks against Express on port 5000. The other six tests intercept requests. Expect two synthetic companies, six visible jobs, two platform search matches and three jobs per company. The seeded directory is independent of the private-to-approved queue test.
 
 ```bash
 curl 'http://localhost:5000/api/v1/health'
@@ -228,6 +254,8 @@ curl 'http://localhost:5000/api/v1/jobs/search?q=platform'
 curl 'http://localhost:5000/api/v1/companies'
 curl 'http://localhost:5000/api/v1/jobs?limit=101'
 ```
+
+Stop the services with Ctrl+C and wait for worker shutdown. Remove only the disposable database whose exact identity you recorded at startup. Integration suites clean up their own databases and queue prefixes. Never flush shared Redis.
 
 For integration tests, supply `TEST_MONGODB_URI` for an isolated replica-set test database and `TEST_REDIS_URL` explicitly. Use `TEST_COLLECTION_TIMEOUT_MS=600000` when running the full suite on Atlas. See the [API contract](../api/jobs.md) for all routes and filters.
 
