@@ -92,6 +92,7 @@ export const sourceRepository = {
     if (!(await Company.exists({ _id: companyId })))
       throw new TypeError("Source company does not exist");
     const identity = { companyId, provider: value.provider, externalKey: value.externalKey };
+    const revision = value.isEnabled ? {} : { $inc: { publicationRevision: 1 } };
     const set = {
       endpointUrl: value.endpointUrl,
       isEnabled: value.isEnabled,
@@ -102,12 +103,12 @@ export const sourceRepository = {
     try {
       await Source.updateOne(
         identity,
-        { $set: set, $setOnInsert: { status: SourceStatus.UNKNOWN } },
+        { ...revision, $set: set, $setOnInsert: { status: SourceStatus.UNKNOWN } },
         { upsert: true, runValidators: true },
       );
     } catch (error) {
       if (!isDuplicateKeyError(error)) throw error;
-      await Source.updateOne(identity, { $set: set }, { runValidators: true });
+      await Source.updateOne(identity, { ...revision, $set: set }, { runValidators: true });
     }
     const source = await Source.findOne(identity);
     if (!source) throw new Error("Source upsert completed without a readable document");
@@ -324,7 +325,7 @@ export const sourceRepository = {
   async disable(id: string): Promise<SourceDto | null> {
     const source = await Source.findByIdAndUpdate(
       parseObjectId(id),
-      { $set: { isEnabled: false } },
+      { $set: { isEnabled: false }, $inc: { publicationRevision: 1 } },
       { returnDocument: "after" },
     );
     return source ? toSourceDto(source) : null;

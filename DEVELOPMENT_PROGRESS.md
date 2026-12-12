@@ -66,10 +66,100 @@ Update this file after each verified milestone. Record evidence, not estimated p
 - Verified the compiled server with an empty development database, then seeded it twice and confirmed six public jobs and two public companies. Checked health, listings, details, search, filtering, pagination, 400 and 404 responses, and clean SIGTERM shutdown.
 - Deferred frontend integration, publisher tooling, automatic expiration, and production query benchmarking.
 
+## Phase 5 job discovery frontend
+
+- Implemented live job discovery, job details, the company directory, company details with scoped results, and a recent-jobs dashboard. Server Components render the route shells. Browser requests use Axios, shared public Zod contracts and TanStack Query.
+- Added URL-synchronized search, filters, sorting and one-page cursor navigation. Added responsive filter controls, accessible loading and error states, light and dark themes, synthetic fixture labels, and validated outbound application links.
+- Verified the compiled frontend in desktop and mobile Chromium against Express, Redis and a disposable local MongoDB replica set seeded with the existing six public jobs and two public companies. Confirmed that private and expired fixtures were excluded and that stopping Express produced a retryable error state.
+- The workspace Vitest suite passed 149 cases with one opt-in provider smoke test skipped. Six deterministic Playwright scenarios passed in Chromium.
+- Atlas and live provider verification were outside the available runtime configuration. Authentication, personalization, and automatic expiration remain deferred. See the [web development guide](apps/web/README.md).
+
 ## Phase 5.1.1 secure Greenhouse source registration
 
 - Replaced the prerequisite company insert with a transactional create-or-reuse operation using the validated company slug and display name.
 - New sources remain disabled and new companies private. Repeated registration preserves existing company and source fields. A conflicting board association aborts registration, including any pending company insert.
-- Registration and activation require explicit authorization to collect and store board content. Redistribution still requires separate company and job approval. Operator publication tooling remains deferred.
+- Registration and activation require explicit authorization to collect and store board content. Redistribution still requires separate company and job approval. Operator commands followed in Phase 5.1.2.
 - Added compiled CLI regression coverage for input and database safety, concurrent registrations, rollback, preservation of source state, and synthetic fixture compatibility. See the [development commands](docs/deployment/local-development.md#register-an-authorized-greenhouse-board).
 - Verified forced lint (12/12 tasks), typecheck (21/21), tests (12/12), and build (12/12). Isolated MongoDB and Redis verification finished with 159 passing cases and one skipped opt-in live smoke. A separate snapshot of the discovery UI at `175e193` passed eight Vitest and six mocked Chromium tests.
+
+## Phase 5.1.2 development publication approval
+
+- The branch started at the API merge `0d77861`. Restored registration from `2538d87` and the discovery frontend from `175e193` before integrating publication. The UI implementation and its tests match the frontend branch.
+- Added guarded inspection, dry runs, company and job decisions, and an atomic reviewed batch of up to 20 jobs. See the [operator runbook](docs/deployment/local-development.md#publication-review), [environment settings](docs/deployment/environment-variables.md#development-publication-operator), [policy and rollback](docs/architecture/job-collection.md#development-publication-policy) and [audit indexes](docs/database/indexes.md#publication-audit).
+- Verified rollback on audit failure and forced concurrent company, source and content changes between the approval snapshot and the first write. Tested a registered synthetic board through BullMQ, both workers, the offline Greenhouse adapter and Express, including unchanged collection, changed content, re-review and withdrawal.
+- Forced lint 12/12, typecheck 21/21, test 12/12 and build 12/12 passed. Vitest passed 77 server, 101 worker and eight web cases. Six mocked Chromium scenarios passed using installed build 1248. The opt-in live smoke was skipped. Verification used disposable local MongoDB 8.0 and Redis 7.4 with the 600000 ms collection budget. Atlas was not exercised.
+- Authentication, automatic validation of rights and production deployment remain outside this development workflow.
+
+### Integration database naming correction
+
+- Shortened registration and publication database names to `careerping_dev_reg_` and `careerping_dev_pub_` plus 16 hexadecimal characters each. Both use 35 UTF-8 bytes within the observed 38-byte Atlas limit. Local replica-set verification does not establish Atlas compatibility.
+- Merge verification on a local MongoDB replica set and isolated Redis passed all 46 database cases and the targeted publication queue case. Forced lint (12/12), typecheck (21/21), tests (12/12) and build (12/12) passed. The full suite passed 186 cases (77 server, 101 worker, 8 web) and skipped the opt-in live smoke. Atlas was unavailable for this run.
+
+### Phase 5.1.2 file inventory
+
+<details>
+<summary>Modified paths relative to the API merge, including restored branch changes</summary>
+
+- `DEVELOPMENT_PROGRESS.md`
+- `apps/server/tests/integration/database.integration.test.ts`
+- `apps/web/README.md`
+- `apps/web/src/app/(dashboard)/companies/[companyId]/page.tsx`
+- `apps/web/src/app/(dashboard)/companies/page.tsx`
+- `apps/web/src/app/(dashboard)/dashboard/page.tsx`
+- `apps/web/src/app/(dashboard)/jobs/[jobId]/page.tsx`
+- `apps/web/src/app/(dashboard)/jobs/page.tsx`
+- `apps/web/src/app/(dashboard)/layout.tsx`
+- `apps/web/src/app/(dashboard)/loading.tsx`
+- `apps/web/src/app/layout.tsx`
+- `apps/web/src/components/common/EmptyState.tsx`
+- `apps/web/src/components/common/ErrorState.tsx`
+- `apps/web/src/components/common/Pagination.tsx`
+- `apps/web/src/components/common/SearchInput.tsx`
+- `apps/web/src/components/common/ThemeToggle.tsx`
+- `apps/web/src/config/env.ts`
+- `apps/web/src/features/companies/api/companies.api.ts`
+- `apps/web/src/features/companies/components/CompanyCard.tsx`
+- `apps/web/src/features/companies/components/CompanyDetails.tsx`
+- `apps/web/src/features/companies/components/CompanyList.tsx`
+- `apps/web/src/features/companies/hooks/useCompanies.ts`
+- `apps/web/src/features/companies/hooks/useCompanyDetails.ts`
+- `apps/web/src/features/jobs/api/jobs.api.ts`
+- `apps/web/src/features/jobs/components/JobCard.tsx`
+- `apps/web/src/features/jobs/components/JobDetails.tsx`
+- `apps/web/src/features/jobs/components/JobFeed.tsx`
+- `apps/web/src/features/jobs/components/JobFilters.tsx`
+- `apps/web/src/features/jobs/components/JobList.tsx`
+- `apps/web/src/features/jobs/hooks/useJobDetails.ts`
+- `apps/web/src/features/jobs/hooks/useJobFilters.ts`
+- `apps/web/src/features/jobs/hooks/useJobs.ts`
+- `apps/web/src/lib/axios.ts`
+- `apps/web/src/lib/query-client.ts`
+- `apps/web/src/providers/QueryProvider.tsx`
+- `apps/web/src/providers/ThemeProvider.tsx`
+- `apps/web/src/utils/error.ts`
+- `apps/web/src/utils/validation.ts`
+- `apps/web/tests/e2e/jobs.spec.ts`
+- `apps/web/vitest.config.mts`
+- `apps/workers/tests/collection.integration.test.ts`
+- `docs/api/jobs.md`
+- `docs/architecture/job-collection.md`
+- `docs/database/indexes.md`
+- `docs/deployment/environment-variables.md`
+- `docs/deployment/local-development.md`
+- `packages/database/src/models/audit-log.model.ts`
+- `packages/database/src/models/company.model.ts`
+- `packages/database/src/models/index.ts`
+- `packages/database/src/models/job.model.ts`
+- `packages/database/src/models/source.model.ts`
+- `packages/database/src/repositories/audit-log.repository.ts`
+- `packages/database/src/repositories/company.repository.ts`
+- `packages/database/src/repositories/job.repository.ts`
+- `packages/database/src/repositories/source.repository.ts`
+- `packages/database/src/seeds/admin.seed.ts`
+- `packages/database/src/seeds/index.ts`
+- `packages/database/src/seeds/sources.seed.ts`
+- `packages/database/src/utils/indexes.ts`
+
+The only added path relative to the API merge is `apps/web/tests/jobs.test.tsx`, restored from `175e193`. Publication uses existing placeholders and directories.
+
+</details>

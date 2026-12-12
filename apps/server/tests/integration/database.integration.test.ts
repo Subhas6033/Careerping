@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import mongoose from "mongoose";
 import request from "supertest";
 import { app } from "../../src/app.js";
@@ -13,6 +13,7 @@ import {
   type DiscoveredJobInput,
 } from "@careerping/shared";
 import {
+  AuditLog,
   Company,
   Job,
   Source,
@@ -28,6 +29,20 @@ import {
   sourceRepository,
   verifyCoreIndexes,
 } from "@careerping/database";
+
+async function cleanUpTestDatabase(expectedName: string | undefined) {
+  try {
+    if (
+      expectedName &&
+      mongoose.connection.readyState === 1 &&
+      mongoose.connection.name === expectedName
+    ) {
+      await mongoose.connection.dropDatabase();
+    }
+  } finally {
+    await disconnectDB();
+  }
+}
 
 const configuredTestUri = process.env.TEST_MONGODB_URI;
 const isolated = configuredTestUri ? createIsolatedTestUri(configuredTestUri) : undefined;
@@ -52,14 +67,7 @@ describe.skipIf(!isolated)("MongoDB persistence integration", () => {
   });
 
   afterAll(async () => {
-    if (
-      isolated &&
-      mongoose.connection.readyState === 1 &&
-      mongoose.connection.name === isolated.databaseName
-    ) {
-      await mongoose.connection.dropDatabase();
-      await disconnectDB();
-    }
+    await cleanUpTestDatabase(isolated?.databaseName);
   }, 30_000);
 
   it("upserts companies idempotently and enforces unique source identity", async () => {
@@ -566,6 +574,43 @@ describe("Greenhouse registration input safety", () => {
   );
 });
 
+describe("publication input guard", () => {
+  const entry = {
+    id: "a".repeat(24),
+    reviewToken: "a".repeat(64),
+    hash: "b".repeat(64),
+    authorizationRef: "test-license",
+  };
+  it.each([
+    ["approve-job", { NODE_ENV: "production" }],
+    ["approve-job", { DEV_MONGODB_URI: "mongodb://user:secret@localhost/careerping" }],
+    ["approve-job", { DEV_MONGODB_URI: "mongodb://localhost/careerping_dev?dbName=other" }],
+    ["approve-job", { PUBLICATION_ID: "bad" }],
+    ["approve-job", { PUBLICATION_OPERATOR: "" }],
+    ["approve-job", { PUBLICATION_REF: "" }],
+    ["approve-job", { PUBLICATION_HASH: "" }],
+    ["approve-job", { PUBLICATION_TOKEN: "" }],
+    ["approve-company", { PUBLICATION_REF: "" }],
+    ["revoke-company", { PUBLICATION_REASON: "" }],
+    ["approve-job", { PUBLICATION_DRY_RUN: "yes" }],
+    ["approve-reviewed-jobs", { PUBLICATION_REVIEWS: JSON.stringify([entry, entry]) }],
+    ["approve-reviewed-jobs", { PUBLICATION_REVIEWS: JSON.stringify(Array(21).fill(entry)) }],
+    ["approve-reviewed-jobs", { PUBLICATION_REVIEWS: "[{}]" }],
+  ] as const)("rejects invalid command %#", async (mode, overrides) => {
+    await expect(
+      seedCommand(mode, {
+        PUBLICATION_ID: entry.id,
+        PUBLICATION_OPERATOR: "test",
+        PUBLICATION_TOKEN: entry.reviewToken,
+        PUBLICATION_REF: entry.authorizationRef,
+        PUBLICATION_HASH: entry.hash,
+        PUBLICATION_DRY_RUN: "false",
+        ...overrides,
+      }),
+    ).rejects.toMatchObject({ code: 1, stdout: "", stderr: expect.not.stringContaining("secret") });
+  });
+});
+
 describe.skipIf(!registrationUri)("Greenhouse development registration CLI", () => {
   beforeAll(async () => {
     if (!registrationUri) throw new Error("TEST_MONGODB_URI is required");
@@ -575,8 +620,7 @@ describe.skipIf(!registrationUri)("Greenhouse development registration CLI", () 
   }, 30_000);
 
   afterAll(async () => {
-    if (mongoose.connection.name === registrationDatabase) await mongoose.connection.dropDatabase();
-    await disconnectDB();
+    await cleanUpTestDatabase(registrationDatabase);
   }, 30_000);
 
   it("creates one private company and disabled source under concurrent registration", async () => {
@@ -747,6 +791,260 @@ describe.skipIf(!registrationUri)("Greenhouse development registration CLI", () 
     expect(await Source.findById(legacy.id).lean()).toEqual(saved);
   }, 60_000);
 
+  const operator = "test-reviewer";
+  const ref = "synthetic-rights-1";
+  async function cli(mode: string, env: Record<string, string> = {}) {
+    const { stdout } = await seedCommand(mode, {
+      PUBLICATION_OPERATOR: operator,
+      PUBLICATION_REF: ref,
+      PUBLICATION_REASON: "rights-ended",
+      PUBLICATION_DRY_RUN: "false",
+      ...env,
+    });
+    expect(stdout).not.toContain(ref);
+    return JSON.parse(stdout);
+  }
+  async function inspect(target: string, id: string) {
+    const {
+      results: [row],
+    } = await cli("inspect-publication", { PUBLICATION_TARGET: target, PUBLICATION_ID: id });
+    return {
+      PUBLICATION_ID: id,
+      PUBLICATION_TOKEN: row.reviewToken,
+      PUBLICATION_HASH: row.hash ?? "",
+    };
+  }
+  async function publicationFixture(slug: string) {
+    const { companyId, sourceId } = await cli("register-greenhouse", {
+      GREENHOUSE_COMPANY_SLUG: slug,
+      GREENHOUSE_BOARD_TOKEN: slug,
+    });
+    await sourceRepository.enable(sourceId);
+    const input = {
+      companyId,
+      sourceId,
+      externalId: "post-1",
+      title: "Synthetic Engineer",
+      observedAt: "2026-01-01T00:00:00Z",
+    };
+    const { job } = await jobRepository.upsertDiscoveredJob(input);
+    const company = await inspect("company", companyId);
+    return { companyId, sourceId, input, job, company };
+  }
+
+  it("guards review, approval, batch atomicity, API exposure and withdrawals", async () => {
+    const { job, company, companyId, input } = await publicationFixture("publication-lifecycle");
+    const detail = "/api/v1/jobs/" + job.id;
+    const companyPath = "/api/v1/companies/" + companyId;
+    await request(app).get(detail).expect(404);
+    await request(app).get(companyPath).expect(404);
+    const early = await inspect("job", job.id);
+    await expect(cli("approve-job", early)).rejects.toMatchObject({ code: 1 });
+    // A legacy job flag on a private company must not leak through initial approval.
+    await Job.updateOne({ _id: job.id }, { $set: { isPublic: true } });
+    const before = await Company.findById(companyId).lean();
+    const preview = await cli("approve-company", { ...company, PUBLICATION_DRY_RUN: "true" });
+    expect(preview.results[0]).toMatchObject({ intended: "approve", jobsToWithdraw: 1 });
+    expect(await Company.findById(companyId).lean()).toEqual(before);
+    expect(await AuditLog.countDocuments({ targetId: companyId })).toBe(0);
+    await cli("approve-company", company);
+    await cli("approve-company", company);
+    expect(await AuditLog.countDocuments({ targetId: companyId })).toBe(1);
+    await request(app).get(companyPath).expect(200);
+    await request(app).get(detail).expect(404);
+    const review = await inspect("job", job.id);
+    const other = (await jobRepository.upsertDiscoveredJob({ ...input, externalId: "post-2" })).job;
+    const second = await inspect("job", other.id);
+    const rows = [review, second].map((env) => ({
+      id: env.PUBLICATION_ID,
+      hash: env.PUBLICATION_HASH,
+      reviewToken: env.PUBLICATION_TOKEN,
+      authorizationRef: ref,
+    }));
+    const stale = {
+      PUBLICATION_REVIEWS: JSON.stringify([rows[0], { ...rows[1], hash: "0".repeat(64) }]),
+    };
+    const dry = await cli("approve-reviewed-jobs", { ...stale, PUBLICATION_DRY_RUN: "true" });
+    expect(dry.results.map((r: { eligible: boolean }) => r.eligible).sort()).toEqual([false, true]);
+    await expect(cli("approve-reviewed-jobs", stale)).rejects.toMatchObject({ code: 1 });
+    expect(await Job.countDocuments({ companyId, isPublic: true })).toBe(0);
+    const batch = await cli("approve-reviewed-jobs", { PUBLICATION_REVIEWS: JSON.stringify(rows) });
+    expect(
+      await AuditLog.countDocuments({
+        operationId: batch.operationId,
+        operator,
+        authorizationRef: ref,
+      }),
+    ).toBe(2);
+    for (const path of [
+      detail,
+      companyPath,
+      companyPath + "/jobs",
+      "/api/v1/jobs",
+      "/api/v1/jobs/recent",
+      "/api/v1/jobs/search?q=Engineer",
+      "/api/v1/companies",
+    ]) {
+      const response = await request(app).get(path).expect(200);
+      expect(response.text).toContain(
+        path.includes("companies") && !path.endsWith("/jobs") ? companyId : job.id,
+      );
+      expect(response.text).not.toMatch(
+        /synthetic-rights|test-reviewer|publicationRevision|reviewToken|approvedSourceRevision|authorizationRef/,
+      );
+    }
+    await cli("revoke-job", review);
+    await cli("revoke-job", review);
+    expect(
+      await AuditLog.countDocuments({ targetId: job.id, action: "revoke", reason: "rights-ended" }),
+    ).toBe(1);
+    await jobRepository.upsertDiscoveredJob({ ...input, observedAt: "2026-02-01T00:00:00Z" });
+    await request(app).get(detail).expect(404);
+    await expect(cli("approve-job", review)).rejects.toMatchObject({ code: 1 });
+    await cli("revoke-company", company);
+    await cli("revoke-company", company);
+    await request(app).get(companyPath).expect(404);
+    await request(app)
+      .get("/api/v1/jobs/" + other.id)
+      .expect(404);
+    await cli("approve-company", await inspect("company", companyId));
+    await request(app)
+      .get("/api/v1/jobs/" + other.id)
+      .expect(404);
+    await expect(cli("approve-job", second)).rejects.toMatchObject({ code: 1 });
+  }, 120000);
+
+  it("blocks missing, inactive and expired targets and rolls back a failed audit insert", async () => {
+    const { companyId, company, job } = await publicationFixture("publication-rollback");
+    for (const mode of ["approve-company", "approve-job"]) {
+      await expect(
+        cli(mode, {
+          ...company,
+          PUBLICATION_ID: new mongoose.Types.ObjectId().toString(),
+          PUBLICATION_HASH: "1".repeat(64),
+        }),
+      ).rejects.toMatchObject({ code: 1 });
+    }
+    await Company.updateOne({ _id: companyId }, { $set: { isActive: false } });
+    await expect(cli("approve-company", company)).rejects.toMatchObject({ code: 1 });
+    await Company.updateOne({ _id: companyId }, { $set: { isActive: true } });
+    // Force a real E11000 on the audit write in this disposable database only.
+    const index = await AuditLog.collection.createIndex(
+      { operator: 1 },
+      { unique: true, partialFilterExpression: { operator: "rollback-test" } },
+    );
+    try {
+      await cli("approve-company", { ...company, PUBLICATION_OPERATOR: "rollback-test" });
+      const reviewed = await inspect("job", job.id);
+      await expect(
+        cli("approve-job", { ...reviewed, PUBLICATION_OPERATOR: "rollback-test" }),
+      ).rejects.toMatchObject({ code: 1 });
+      expect((await Job.findById(job.id))?.isPublic).toBe(false);
+      expect(await AuditLog.countDocuments({ targetId: job.id })).toBe(0);
+      await Job.updateOne({ _id: job.id }, { $set: { status: "expired" } });
+      await expect(cli("approve-job", reviewed)).rejects.toMatchObject({ code: 1 });
+    } finally {
+      await AuditLog.collection.dropIndex(index);
+    }
+  }, 60000);
+
+  it("serializes competing approvals, revocation, source disable and collection", async () => {
+    const { company, companyId, sourceId, input, job } =
+      await publicationFixture("publication-races");
+    await cli("approve-company", company);
+    let review = await inspect("job", job.id);
+    await Promise.all([cli("approve-job", review), cli("approve-job", review)]);
+    expect(await AuditLog.countDocuments({ targetId: job.id })).toBe(1);
+    await cli("revoke-job", review);
+    review = await inspect("job", job.id);
+    const race = async (action: Promise<unknown>) => {
+      const [approval] = await Promise.all([
+        cli("approve-job", review).then(
+          () => 0,
+          (e) => e.code,
+        ),
+        action,
+      ]);
+      expect([0, 1]).toContain(approval);
+      expect(await jobRepository.findPublicById(job.id)).toBeNull();
+      await expect(cli("approve-job", review)).rejects.toMatchObject({ code: 1 });
+    };
+    await race(cli("revoke-job", review));
+    review = await inspect("job", job.id);
+    await race(cli("revoke-company", company));
+    await cli("approve-company", await inspect("company", companyId));
+    review = await inspect("job", job.id);
+    await cli("approve-job", review);
+    await race(sourceRepository.disable(sourceId));
+    await sourceRepository.enable(sourceId);
+    expect(await jobRepository.findPublicById(job.id)).toBeNull();
+    await expect(cli("approve-job", review)).rejects.toMatchObject({ code: 1 });
+    review = await inspect("job", job.id);
+    await cli("approve-job", review);
+    expect(await jobRepository.findPublicById(job.id)).not.toBeNull();
+    await race(
+      jobRepository.upsertDiscoveredJob({
+        ...input,
+        title: "Revised title",
+        observedAt: "2026-03-01T00:00:00Z",
+      }),
+    );
+    expect((await jobRepository.upsertDiscoveredJob(input)).outcome).toBe("stale");
+    expect(await jobRepository.findPublicById(job.id)).toBeNull();
+  }, 120000);
+  it("rechecks a transaction snapshot when a parent or the job changes before its first write", async () => {
+    const { runPublication } =
+      await import("../../../../packages/database/dist/seeds/admin.seed.js");
+    const { job, company, sourceId, input } = await publicationFixture("snapshot-fences");
+    await cli("approve-company", company);
+    const interrupt = async (change: () => Promise<unknown>) => {
+      const review = await inspect("job", job.id);
+      // Run the competing write after all snapshot reads, before acquiring the first parent fence.
+      const write = Company.collection.updateOne.bind(Company.collection);
+      const gate = vi
+        .spyOn(Company.collection, "updateOne")
+        .mockImplementationOnce(async (...args) => {
+          await change();
+          return write(...args);
+        });
+      try {
+        await expect(
+          runPublication({
+            inspect: false,
+            approve: true,
+            operator,
+            reason: "",
+            revokeToken: "",
+            dryRun: false,
+            job: true,
+            entries: [
+              {
+                id: job.id,
+                hash: review.PUBLICATION_HASH,
+                reviewToken: review.PUBLICATION_TOKEN,
+                authorizationRef: ref,
+              },
+            ],
+          }),
+        ).rejects.toThrow("Publication blocked");
+        expect(gate).toHaveBeenCalledOnce();
+        expect(await AuditLog.countDocuments({ targetId: job.id })).toBe(0);
+        expect(await jobRepository.findPublicById(job.id)).toBeNull();
+      } finally {
+        gate.mockRestore();
+      }
+    };
+    await interrupt(() => sourceRepository.disable(sourceId));
+    await sourceRepository.enable(sourceId);
+    await interrupt(() =>
+      jobRepository.upsertDiscoveredJob({
+        ...input,
+        title: "Changed after review",
+        observedAt: "2026-04-01T00:00:00Z",
+      }),
+    );
+    await interrupt(() => cli("revoke-company", company));
+  }, 60000);
   it("still seeds synthetic public, private, and expired fixtures with disabled sources", async () => {
     await seedCommand("fixtures");
     const sources = await Source.find({ externalKey: "development-fixture-board" }).lean();

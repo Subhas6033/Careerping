@@ -6,6 +6,12 @@ import { connectDB, disconnectDB } from "../connection.js";
 import { initializeCoreIndexes } from "../utils/indexes.js";
 import { sanitizeError } from "../utils/safe-error.js";
 import { mongoUriForDatabase } from "../utils/mongo-uri.js";
+import {
+  publicationCommands,
+  publicationOptions,
+  runPublication,
+  PublicationError,
+} from "./admin.seed.js";
 import { seedDevelopmentCompany } from "./companies.seed.js";
 import {
   developmentCompanyName,
@@ -19,7 +25,10 @@ import {
 export { seedDevelopmentCompany } from "./companies.seed.js";
 export { seedDevelopmentSource } from "./sources.seed.js";
 
-export async function runDevelopmentSeeds(mode = "fixtures"): Promise<void> {
+export async function runDevelopmentSeeds(
+  mode = "fixtures",
+  progress = { stage: "validation" },
+): Promise<void> {
   if (process.env.NODE_ENV !== "development")
     throw new Error("Seed command requires NODE_ENV=development");
   const uri = process.env.DEV_MONGODB_URI;
@@ -42,15 +51,24 @@ export async function runDevelopmentSeeds(mode = "fixtures"): Promise<void> {
     );
   }
 
-  const greenhouse = mode === "fixtures" ? undefined : greenhouseOptions(mode);
-  await connectDB(pinnedUri);
+  const publication = publicationCommands.has(mode) ? publicationOptions(mode) : undefined;
+  const greenhouse = mode === "fixtures" || publication ? undefined : greenhouseOptions(mode);
   try {
+    progress.stage = "connect";
+    if (publication?.dryRun)
+      await mongoose.connect(pinnedUri, { autoIndex: false, autoCreate: false });
+    else await connectDB(pinnedUri);
+    progress.stage = "verify-database";
     if (mongoose.connection.name !== databaseName)
       throw new Error("Connected database does not match DEV_MONGODB_URI");
-    await initializeCoreIndexes();
+    progress.stage = "initialize-indexes";
+    if (!publication?.dryRun) await initializeCoreIndexes();
+    progress.stage = "execute";
+    if (publication) return await runPublication(publication);
     if (greenhouse) {
       const { slug, board, name } = greenhouse;
       if (name !== undefined) {
+        progress.stage = "register-greenhouse";
         const { company, source, companyCreated, sourceCreated } =
           await registerGreenhouseDevelopmentSource(slug, name, board);
         console.info(
@@ -108,7 +126,10 @@ export async function runDevelopmentSeeds(mode = "fixtures"): Promise<void> {
       "Synthetic CareerPing directory and job fixtures are ready. Collection sources are disabled.",
     );
   } finally {
-    await disconnectDB();
+    await disconnectDB().catch((error: unknown) => {
+      progress.stage = "disconnect";
+      throw error;
+    });
   }
 }
 
@@ -142,18 +163,61 @@ function greenhouseOptions(mode: string) {
   };
 }
 
+// Driver messages can include connection details. Emit only known class names
+// and integer server codes or explicitly recognized transport codes.
+function greenhouseDiagnostic(error: unknown, stage: string) {
+  const classes = [
+    "Error",
+    "TypeError",
+    "ValidationError",
+    "MongoServerError",
+    "MongoNetworkError",
+    "MongoNetworkTimeoutError",
+    "MongoServerSelectionError",
+    "MongooseServerSelectionError",
+    "MongoParseError",
+    "MongoInvalidArgumentError",
+    "MongoTransactionError",
+    "MongoBulkWriteError",
+  ];
+  const errorClass =
+    error instanceof Error && classes.includes(error.name) ? error.name : "UnknownError";
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  const safeCode =
+    (typeof code === "number" && Number.isSafeInteger(code)) ||
+    (typeof code === "string" &&
+      ["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN"].includes(code))
+      ? code
+      : "unknown";
+  return `stage=${stage} class=${errorClass} code=${safeCode}`;
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runDevelopmentSeeds(process.argv[2]).catch((error: unknown) => {
-    if (process.argv[2]?.endsWith("-greenhouse")) {
-      const message =
-        error instanceof Error &&
-        /^(Set GREENHOUSE|Explicit development|Development company|Development Greenhouse|Development source|Unsupported development|DEV_MONGODB_URI|Seed command)/.test(
-          error.message,
-        )
-          ? error.message
-          : "Development Greenhouse command failed";
-      console.error(message);
-    } else console.error(sanitizeError(error));
+  const progress = { stage: "validation" };
+  if (publicationCommands.has(process.argv[2] ?? "") && process.argv.length !== 3) {
+    console.error(
+      "Publication commands accept environment options only. Use PUBLICATION_DRY_RUN=true for a preview",
+    );
     process.exitCode = 1;
-  });
+  } else
+    runDevelopmentSeeds(process.argv[2], progress).catch((error: unknown) => {
+      if (publicationCommands.has(process.argv[2] ?? ""))
+        console.error(
+          error instanceof PublicationError
+            ? error.message
+            : "Development publication command failed",
+        );
+      else if (process.argv[2]?.endsWith("-greenhouse")) {
+        const message =
+          error instanceof Error &&
+          error.constructor === Error &&
+          /^(Set GREENHOUSE|Explicit development|Development company|Development Greenhouse|Development source|Unsupported development|DEV_MONGODB_URI|Seed command)/.test(
+            error.message,
+          )
+            ? error.message
+            : "Development Greenhouse command failed";
+        console.error(message, greenhouseDiagnostic(error, progress.stage));
+      } else console.error(sanitizeError(error));
+      process.exitCode = 1;
+    });
 }

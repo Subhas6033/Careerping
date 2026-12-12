@@ -14,7 +14,7 @@ All routes are read-only and relative to `/api/v1`. They require no authenticati
 
 ## Visibility
 
-Publication requires an explicit `isPublic: true` on the job and its company. The job must be active and the company must be active. Missing flags default to private. Source enablement and collection permission do not grant publication rights. Review redistribution rights and the actual content before approving real records. A content-changing job observation withdraws its approval. An unchanged observation advances its internal observation timestamp without withdrawing approval. An operator can hide a job or an entire company's directory and jobs by clearing the corresponding approval flag. There is no public write endpoint.
+Publication requires an explicit `isPublic: true` on the job and its company. The job must be active and the company must be active. Missing flags default to private. Source enablement and collection permission do not grant publication rights. Review redistribution rights and the actual content before approving real records. A content-changing job observation withdraws its approval. An unchanged observation advances its internal observation timestamp without withdrawing approval. Use audited withdrawal to hide a job or an entire company's directory and jobs. There is no public write endpoint.
 
 Expired, closed, and hidden jobs return the same 404 as missing jobs. Active status reflects CareerPing's database. Automatic expiration is deferred, so verify availability on the provider's website. Descriptions are plain text with literal angle brackets neutralized. Render them as text. List rows omit the description and other detail-only fields. Optional values are omitted when unavailable, and unknown work mode uses the shared `unspecified` value. Source data, content hashes, operational metadata, and application links with credential-like parameters are excluded.
 
@@ -88,3 +88,7 @@ Malformed input and incompatible cursors return 400. Missing or private records 
 The API uses partial indexes for public browse, company-scoped browse, directory order, and native text search. The server initializes declared indexes before listening. Existing records require no approval backfill. MongoDB allows one text index per collection, so review any separately managed jobs text index before rolling out. Startup does not drop indexes. Query execution has a two-second MongoDB server limit. Optional filters may run as residual predicates. The API does not use response caching.
 
 See [development fixtures and verification](../deployment/local-development.md) and [index definitions](../database/indexes.md). Authentication, matching, notifications, application tracking, and automatic expiration remain deferred.
+
+### Operator publication
+
+Use the [development publication CLI](../deployment/local-development.md#publication-review). The API has no public approval route. All job reads, including keyword search and company-scoped results, verify the enabled source and matching source generation for CLI-approved jobs. A company withdrawal also clears job approvals. The [publication policy](../architecture/job-collection.md#development-publication-policy) describes legacy flags and migration. Internal revisions, hashes, references, operators and audit events are excluded from all public DTOs.

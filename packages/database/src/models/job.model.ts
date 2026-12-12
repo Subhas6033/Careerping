@@ -24,6 +24,8 @@ export interface JobRecord extends Omit<
   lastSeenAt: Date;
   expiredAt?: Date;
   status: JobStatus;
+  publicationRevision?: number;
+  approvedSourceRevision?: number;
   isPublic?: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -132,6 +134,8 @@ const jobSchema = new Schema<JobRecord>(
     contentHash: { type: String, trim: true, maxlength: 256 },
     publishedAt: Date,
     providerUpdatedAt: Date,
+    publicationRevision: Number,
+    approvedSourceRevision: Number,
     isPublic: { type: Boolean, default: false },
     discoveredAt: { type: Date, required: true, default: Date.now },
     firstSeenAt: { type: Date, required: true, default: Date.now },

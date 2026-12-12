@@ -34,3 +34,12 @@ No TTL index is declared. Define a retention policy and review its operational e
 | companies | `company_public_name_cursor` | `name`, `_id` ascending for directory browse |
 
 Job indexes are partial on active approved jobs. The directory index is partial on active approved companies. Queries traverse the date or name indexes in either direction. Public job reads join on the company's indexed ID and then enforce company approval. No production indexes are dropped automatically.
+
+## Publication audit
+
+| Collection | Name | Keys and purpose |
+| --- | --- | --- |
+| audit_logs | `audit_target_history` | `{ target: 1, targetId: 1, occurredAt: -1, _id: -1 }` for a target's decision history |
+| audit_logs | `audit_operation_target` | Unique `{ operationId: 1, targetId: 1 }` for correlating a reviewed batch and preventing duplicate target events within one operation |
+
+The publication CLI initializes these indexes before a mutation. Read-only inspection and previews skip initialization. Public job queries also join the source by its existing indexed ID to check managed reviews. Measure that join and the cost of withdrawing large sets of jobs before production rollout.
