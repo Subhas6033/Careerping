@@ -9,7 +9,7 @@ import {
   type CompanyDto,
   type CompanyInput,
 } from "@careerping/shared";
-import { Types } from "mongoose";
+import { Types, type ClientSession } from "mongoose";
 import { Company, type CompanyRecord } from "../models/company.model.js";
 import { isDuplicateKeyError } from "../utils/duplicate-key.js";
 import {
@@ -32,6 +32,19 @@ export const companyRepository = {
   async create(input: CompanyInput): Promise<CompanyDto> {
     const value = companySchema.parse(input);
     return toCompanyDto(await Company.create(value));
+  },
+
+  async createOrReuseBySlug(input: CompanyInput, session: ClientSession) {
+    const value = companySchema.parse(input);
+    const existing = await Company.findOne({ slug: value.slug }).session(session);
+    if (existing) {
+      if (existing.name !== value.name)
+        throw new Error("Development company slug belongs to a different display name");
+      return { company: toCompanyDto(existing), created: false };
+    }
+    const company = new Company(value);
+    await company.save({ session });
+    return { company: toCompanyDto(company), created: true };
   },
 
   async upsertBySlug(input: CompanyInput): Promise<CompanyDto> {

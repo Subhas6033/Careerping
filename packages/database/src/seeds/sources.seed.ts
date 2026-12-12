@@ -1,10 +1,13 @@
 import {
   greenhouseBoardTokenSchema,
+  companySchema,
   JobStatus,
   type CompanyDto,
   type DiscoveredJobInput,
 } from "@careerping/shared";
 import mongoose from "mongoose";
+import { isDuplicateKeyError } from "../utils/duplicate-key.js";
+import { companyRepository } from "../repositories/company.repository.js";
 import { Company, Job } from "../models/index.js";
 import { jobRepository } from "../repositories/job.repository.js";
 import { sourceRepository } from "../repositories/source.repository.js";
@@ -21,57 +24,95 @@ export async function seedDevelopmentSource(company: CompanyDto) {
   });
 }
 
+export function developmentGreenhouseBoard(suppliedBoard: string | undefined): string {
+  const board = greenhouseBoardTokenSchema.safeParse(suppliedBoard);
+  if (!board.success || board.data === "development-fixture-board")
+    throw new Error("Explicit development Greenhouse board token required");
+  return board.data;
+}
+
+export function developmentCompanyName(slug: string, suppliedName: string | undefined): string {
+  const name = companySchema.shape.name.safeParse(suppliedName);
+  if (!name.success || /[\p{Cc}]/u.test(name.data))
+    throw new Error(
+      "Development company display name must be 1–160 characters without control characters",
+    );
+  if (slug === "careerping-development-fixture" || slug === "careerping-synthetic-studio")
+    throw new Error("Development company slug is reserved for synthetic fixtures");
+  return name.data;
+}
+
+export async function registerGreenhouseDevelopmentSource(
+  slug: string,
+  name: string,
+  board: string,
+) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      // Each retry constructs fresh documents. Avoid Mongoose rollback tracking,
+      // which attempts to restore __v on the strict providerConfig subdocument.
+      return await mongoose.connection.getClient().withSession((session) =>
+        session.withTransaction(async () => {
+          const company = await companyRepository.createOrReuseBySlug(
+            { slug, name, isActive: true },
+            session,
+          );
+          const source = await sourceRepository.registerGreenhouse(
+            company.company.id,
+            board,
+            session,
+          );
+          assertGreenhouseConfiguration(source.source, board);
+          return {
+            company: company.company,
+            source: source.source,
+            companyCreated: company.created,
+            sourceCreated: source.created,
+          };
+        }),
+      );
+    } catch (error) {
+      // A duplicate aborts the transaction. Re-read both identities in a fresh snapshot.
+      if (!isDuplicateKeyError(error)) throw error;
+      if (attempt === 3)
+        throw new Error(
+          "Development Greenhouse registration could not resolve an identity collision",
+          { cause: error },
+        );
+    }
+  }
+}
+
 export async function manageGreenhouseDevelopmentSource(
   mode: string,
   company: CompanyDto,
-  suppliedBoard: string | undefined,
+  board: string,
 ) {
-  const board = greenhouseBoardTokenSchema.safeParse(suppliedBoard);
-  if (
-    process.env.NODE_ENV !== "development" ||
-    !board.success ||
-    board.data === "development-fixture-board"
-  ) {
-    throw new Error("Explicit development Greenhouse board token required");
-  }
-  const existing = await sourceRepository.findByIdentity(company.id, "greenhouse", board.data);
-  if (mode === "register-greenhouse") {
-    if (existing) return existing;
-    try {
-      return await sourceRepository.create({
-        companyId: company.id,
-        provider: "greenhouse",
-        externalKey: board.data,
-        pollingIntervalSeconds: 300,
-        isEnabled: false,
-      });
-    } catch (error) {
-      const concurrent = await sourceRepository.findByIdentity(
-        company.id,
-        "greenhouse",
-        board.data,
-      );
-      if (!concurrent) throw error;
-      return concurrent;
-    }
-  }
+  const existing = await sourceRepository.findByIdentity(company.id, "greenhouse", board);
   if (!existing) throw new Error("Development Greenhouse source has not been registered");
   if (mode === "enable-greenhouse") {
-    if (
-      existing.endpointUrl ||
-      existing.providerConfig?.tenantIdentifier !== undefined ||
-      existing.providerConfig?.apiVersion !== undefined ||
-      existing.providerConfig?.resourcePath !== undefined ||
-      (existing.providerConfig?.boardIdentifier !== undefined &&
-        existing.providerConfig.boardIdentifier !== board.data)
-    ) {
-      throw new Error("Development Greenhouse source has incompatible endpoint configuration");
-    }
+    assertGreenhouseConfiguration(existing, board);
     return sourceRepository.enable(existing.id);
   }
   if (mode === "disable-greenhouse") return sourceRepository.disable(existing.id);
   if (mode === "inspect-greenhouse") return existing;
   throw new Error("Unsupported development source command");
+}
+
+function assertGreenhouseConfiguration(
+  source: Awaited<ReturnType<typeof sourceRepository.create>>,
+  board: string,
+): void {
+  if (
+    source.endpointUrl ||
+    source.providerConfig?.tenantIdentifier !== undefined ||
+    source.providerConfig?.apiVersion !== undefined ||
+    source.providerConfig?.resourcePath !== undefined ||
+    (source.providerConfig?.boardIdentifier !== undefined &&
+      source.providerConfig.boardIdentifier !== board)
+  ) {
+    throw new Error("Development Greenhouse source has incompatible endpoint configuration");
+  }
 }
 
 export async function seedDevelopmentJobs(

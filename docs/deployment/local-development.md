@@ -84,22 +84,88 @@ Redis cleanup is restricted to each run's unique BullMQ prefix. MongoDB tests de
 
 ## Register an authorized Greenhouse board
 
-Use an existing company in the dedicated development database, identified by its slug. Set `DEV_MONGODB_URI` securely to a transaction-capable `careerping_dev` or `careerping_dev_*` database. Supply the authorized board token and company slug in the environment.
+Registration previously required a manually inserted company. It now creates or reuses the company and registers its source in one MongoDB replica-set transaction. The company slug is normalized, and reuse requires the existing display name to match the supplied trimmed name exactly. A board already associated with another company, an ambiguous legacy board association, or an incompatible Greenhouse configuration fails without changing either record. A new company is private and a new source is disabled with a five-minute polling interval. Re-registration preserves existing fields, source health, reservations, and enablement.
+
+Discovery of a public board, permission to collect, permission to store, and permission to redistribute are separate. Set the authorization flag only after confirming both collection and storage permission for the exact board and intended use. Record the authorization through your organization's process. The flag is an operator attestation.
+
+From the workspace root in Bash, enter the URI at a hidden prompt. Use a transaction-capable `careerping_dev` or `careerping_dev_*` database and a private Redis service. For Atlas, retain TLS verification.
 
 ```bash
-pnpm exec turbo run build --filter=@careerping/workers
-NODE_ENV=development GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev register-greenhouse
-NODE_ENV=development pnpm --filter @careerping/database seed:dev inspect-greenhouse
-NODE_ENV=development GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev enable-greenhouse
+read -rs -p 'DEV_MONGODB_URI: ' DEV_MONGODB_URI
+printf '\n'
+export DEV_MONGODB_URI NODE_ENV=development
+node -e 'try {
+  const uri = new URL(process.env.DEV_MONGODB_URI);
+  if (!["mongodb:", "mongodb+srv:"].includes(uri.protocol) ||
+      !/^\/careerping_dev(?:_[a-z0-9_-]+)?$/i.test(uri.pathname)) throw new Error();
+  for (const [key, value] of uri.searchParams) {
+    if (key.toLowerCase() === "dbname" && value !== uri.pathname.slice(1)) throw new Error();
+  }
+  console.log(uri.pathname.slice(1));
+} catch { console.error("Expected a dedicated careerping_dev database path"); process.exitCode = 1; }'
+
+export GREENHOUSE_BOARD_TOKEN='<authorized-board-token>'
+export GREENHOUSE_COMPANY_SLUG='<company-slug>'
+export GREENHOUSE_COMPANY_NAME='<exact-company-display-name>'
+pnpm exec turbo run build --filter=@careerping/server --filter=@careerping/workers
+
+GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev register-greenhouse
+pnpm --filter @careerping/database seed:dev inspect-greenhouse
+GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev register-greenhouse
 ```
 
-Registration creates a disabled source with a five-minute poll interval. Re-registering returns the existing source without changing its enablement. Inspect prints its ID, enablement, polling and health fields. Set the worker `MONGODB_URI` to that same development database and `REDIS_URL` to the private Redis service. Run the roles together for local collection, or configure them independently using the environment example.
+Stop if validation fails. The CLI rejects conflicting database-name overrides. The slugs `careerping-development-fixture` and `careerping-synthetic-studio` and the board `development-fixture-board` are reserved.
+
+Compare the two registration results. The second should report `reused` for both records with the same IDs. The inspect command prints the company and source IDs, identity, enablement, polling interval, and health summary. The seed command also checks the actual connected database name and URI TLS options. Registration performs no provider request or queue dispatch.
+
+Once authorized to begin polling, enable the source explicitly. Use a dedicated database containing only sources currently authorized for the worker to poll. Keep the exported database and Redis settings in each process's environment.
 
 ```bash
 docker compose up -d redis
+export REDIS_URL=redis://127.0.0.1:6380
+export MONGODB_URI="$DEV_MONGODB_URI"
+GREENHOUSE_BOARD_AUTHORIZED=true pnpm --filter @careerping/database seed:dev enable-greenhouse
+
+# Worker terminal
 COLLECTION_SCHEDULER_ENABLED=true COLLECTION_WORKER_ENABLED=true PROCESSING_WORKER_ENABLED=true pnpm --filter @careerping/workers start
-NODE_ENV=development pnpm --filter @careerping/database seed:dev disable-greenhouse
+
+# API terminal with the same MONGODB_URI and REDIS_URL
+CLIENT_URL=http://localhost:3000 PORT=5000 pnpm --filter @careerping/server start
+
+# Frontend terminal on a checkout containing the discovery UI
+NEXT_PUBLIC_API_URL=http://localhost:5000/api/v1 pnpm --filter @careerping/web dev
 ```
+
+Use the IDs from `inspect-greenhouse` to compare stored counts and public visibility. The MongoDB query returns counts only.
+
+```bash
+export SOURCE_ID='<sourceId-from-inspect>'
+export COMPANY_ID='<companyId-from-inspect>'
+pnpm --filter @careerping/database exec node --input-type=module -e '
+  import { connectDB, disconnectDB, Job, mongoUriForDatabase } from "@careerping/database";
+  try {
+    const uri = process.env.DEV_MONGODB_URI;
+    const name = new URL(uri).pathname.slice(1);
+    if (!/^careerping_dev(?:_[a-z0-9_-]+)?$/i.test(name)) throw new Error();
+    const connection = await connectDB(mongoUriForDatabase(uri, name));
+    if (connection.name !== name) throw new Error();
+    const filter = { sourceId: process.env.SOURCE_ID };
+    console.log({ storedJobs: await Job.countDocuments(filter),
+      approvedActiveJobs: await Job.countDocuments({ ...filter, isPublic: true, status: "active" }) });
+  } catch {
+    console.error("Could not count jobs in the dedicated development database");
+    process.exitCode = 1;
+  } finally { await disconnectDB(); }
+'
+curl 'http://localhost:5000/api/v1/jobs?limit=10'
+curl -i "http://localhost:5000/api/v1/companies/$COMPANY_ID"
+curl -i "http://localhost:5000/api/v1/companies/$COMPANY_ID/jobs"
+pnpm --filter @careerping/database seed:dev disable-greenhouse
+```
+
+A newly registered company returns 404 on its public company routes. Collected jobs stay private until the active company and each active job have explicit approval. Existing approvals follow the existing visibility policy, including withdrawal of job approval on a content change. The current [API policy](../api/jobs.md) documents the database approval flags. There is no audited approval command. A follow-up should allow an operator to approve or revoke a specific company or job by ID, require a reviewed content hash for job approval, and record the operator, rights reference and time. Review redistribution rights and the stored content separately before publication.
+
+The registration CLI integration suite uses an isolated `careerping_dev_registration_*` database on the server supplied in `TEST_MONGODB_URI`. Grant the test account access to this disposable database namespace as well as the existing isolated test databases. Use a dedicated replica set and explicitly set `TEST_REDIS_URL` for collection tests. Atlas runs can set `TEST_COLLECTION_TIMEOUT_MS=600000`.
 
 ## Opt-in live Greenhouse smoke
 
