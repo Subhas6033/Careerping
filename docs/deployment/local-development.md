@@ -29,7 +29,8 @@ pnpm test
 The development seed is explicit and leaves its authorized-provider source disabled. Set the environment variables only in your shell or an ignored local env file, and use a dedicated database name:
 
 ```bash
-NODE_ENV=development DEV_MONGODB_URI='mongodb+srv://.../careerping_dev' pnpm --filter @careerping/database seed:dev
+pnpm exec turbo run build --filter=@careerping/database
+NODE_ENV=development DEV_MONGODB_URI="${DEV_MONGODB_URI:?Set a dedicated development URI}" pnpm --filter @careerping/database seed:dev
 ```
 
 The seed creates synthetic fixture jobs and runs only when invoked explicitly. It uses `DEV_MONGODB_URI` and preserves existing records.
@@ -37,7 +38,8 @@ The seed creates synthetic fixture jobs and runs only when invoked explicitly. I
 The server test command always runs unit contract/utility tests. MongoDB integration tests are explicitly reported as skipped if `TEST_MONGODB_URI` is absent. To run them, point it at a dedicated `careerping_test` database (not `careerping`); the suite creates a per-process database name, initializes declared indexes, and drops only that isolated database after the run:
 
 ```bash
-TEST_MONGODB_URI='mongodb+srv://.../careerping_test' pnpm --filter @careerping/server test
+pnpm exec turbo run build --filter=@careerping/database
+TEST_MONGODB_URI="${TEST_MONGODB_URI:?Set an isolated test URI}" pnpm --filter @careerping/server test
 ```
 
 The suite refuses a URI whose database name is not `careerping_test` or `careerping_test_*`. It never falls back to `MONGODB_URI`. Use Atlas or a local MongoDB replica set because the expiration integration case verifies a multi-document transaction.
@@ -165,7 +167,7 @@ pnpm --filter @careerping/database seed:dev disable-greenhouse
 
 A newly registered company returns 404 on its public company routes. Collected jobs stay private until the active company and each active job have explicit approval. Existing approvals follow the existing visibility policy, including withdrawal of job approval on a content change. The current [API policy](../api/jobs.md) documents the database approval flags. Use the [publication review commands](#publication-review) after checking content and redistribution rights.
 
-The registration CLI integration suite uses an isolated `careerping_dev_reg_*` database on the server supplied in `TEST_MONGODB_URI`. Grant the test account access to this disposable database namespace as well as the existing isolated test databases. Use a dedicated replica set and explicitly set `TEST_REDIS_URL` for collection tests. Atlas runs can set `TEST_COLLECTION_TIMEOUT_MS=600000`.
+See [verification](#verification) for test database permissions and cleanup.
 
 ## Opt-in live Greenhouse smoke
 
@@ -313,7 +315,7 @@ Use the operation UUID to locate committed events in `audit_logs`. No-op retries
 
 ### Verification
 
-Use a separate test deployment with permission to create disposable `careerping_test_*`, `careerping_dev_reg_*` and `careerping_dev_pub_*` databases and a private Redis instance. Use a URI naming `careerping_test` for the test connection. The publication pipeline injects synthetic responses into the Greenhouse collector.
+Use a separate test deployment with permission to create disposable `careerping_test_*`, `careerping_dev_reg_*` and `careerping_dev_pub_*` databases and a private Redis instance. Use a URI naming `careerping_test` for the test connection. The registration and publication suites append 16 random hexadecimal characters to `careerping_dev_reg_` and `careerping_dev_pub_`, respectively. Each name is 35 UTF-8 bytes, within the observed 38-byte Atlas limit. Cleanup drops only the exact generated database on a matching open connection and attempts disconnection even if the drop fails. If cleanup fails, verify the deployment and exact generated name before any manual removal. Never drop databases by prefix. The publication pipeline injects synthetic responses into the Greenhouse collector.
 
 ```bash
 read -rs -p 'TEST_MONGODB_URI: ' TEST_MONGODB_URI
@@ -322,6 +324,9 @@ read -rs -p 'TEST_REDIS_URL: ' TEST_REDIS_URL
 printf '\n'
 export TEST_MONGODB_URI TEST_REDIS_URL TEST_COLLECTION_TIMEOUT_MS=600000
 unset GREENHOUSE_LIVE_SMOKE_AUTHORIZED
+pnpm exec turbo run build --filter=@careerping/database --force
+pnpm --filter @careerping/server exec vitest run tests/integration/database.integration.test.ts
+pnpm --filter @careerping/workers exec vitest run tests/collection.integration.test.ts -t "publishes only reviewed Greenhouse fixture versions through the real queue pipeline"
 pnpm exec turbo run lint --force
 pnpm exec turbo run typecheck --force
 pnpm exec turbo run test --force

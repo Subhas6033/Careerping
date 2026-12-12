@@ -78,7 +78,7 @@ Update this file after each verified milestone. Record evidence, not estimated p
 
 - Replaced the prerequisite company insert with a transactional create-or-reuse operation using the validated company slug and display name.
 - New sources remain disabled and new companies private. Repeated registration preserves existing company and source fields. A conflicting board association aborts registration, including any pending company insert.
-- Registration and activation require explicit authorization to collect and store board content. Redistribution still requires separate company and job approval. Operator publication tooling remains deferred.
+- Registration and activation require explicit authorization to collect and store board content. Redistribution still requires separate company and job approval. Operator commands followed in Phase 5.1.2.
 - Added compiled CLI regression coverage for input and database safety, concurrent registrations, rollback, preservation of source state, and synthetic fixture compatibility. See the [development commands](docs/deployment/local-development.md#register-an-authorized-greenhouse-board).
 - Verified forced lint (12/12 tasks), typecheck (21/21), tests (12/12), and build (12/12). Isolated MongoDB and Redis verification finished with 159 passing cases and one skipped opt-in live smoke. A separate snapshot of the discovery UI at `175e193` passed eight Vitest and six mocked Chromium tests.
 
@@ -89,6 +89,11 @@ Update this file after each verified milestone. Record evidence, not estimated p
 - Verified rollback on audit failure and forced concurrent company, source and content changes between the approval snapshot and the first write. Tested a registered synthetic board through BullMQ, both workers, the offline Greenhouse adapter and Express, including unchanged collection, changed content, re-review and withdrawal.
 - Forced lint 12/12, typecheck 21/21, test 12/12 and build 12/12 passed. Vitest passed 77 server, 101 worker and eight web cases. Six mocked Chromium scenarios passed using installed build 1248. The opt-in live smoke was skipped. Verification used disposable local MongoDB 8.0 and Redis 7.4 with the 600000 ms collection budget. Atlas was not exercised.
 - Authentication, automatic validation of rights and production deployment remain outside this development workflow.
+
+### Integration database naming correction
+
+- Shortened registration and publication database names to `careerping_dev_reg_` and `careerping_dev_pub_` plus 16 hexadecimal characters each. Both use 35 UTF-8 bytes within the observed 38-byte Atlas limit. Local replica-set verification does not establish Atlas compatibility.
+- Merge verification on a local MongoDB replica set and isolated Redis passed all 46 database cases and the targeted publication queue case. Forced lint (12/12), typecheck (21/21), tests (12/12) and build (12/12) passed. The full suite passed 186 cases (77 server, 101 worker, 8 web) and skipped the opt-in live smoke. Atlas was unavailable for this run.
 
 ### Phase 5.1.2 file inventory
 

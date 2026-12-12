@@ -1,9 +1,3 @@
-import {
-  publicationCommands,
-  publicationOptions,
-  runPublication,
-  PublicationError,
-} from "./admin.seed.js";
 import { companySlugSchema } from "@careerping/shared";
 import { companyRepository } from "../repositories/company.repository.js";
 import { pathToFileURL } from "node:url";
@@ -12,6 +6,12 @@ import { connectDB, disconnectDB } from "../connection.js";
 import { initializeCoreIndexes } from "../utils/indexes.js";
 import { sanitizeError } from "../utils/safe-error.js";
 import { mongoUriForDatabase } from "../utils/mongo-uri.js";
+import {
+  publicationCommands,
+  publicationOptions,
+  runPublication,
+  PublicationError,
+} from "./admin.seed.js";
 import { seedDevelopmentCompany } from "./companies.seed.js";
 import {
   developmentCompanyName,
@@ -52,7 +52,7 @@ export async function runDevelopmentSeeds(
   }
 
   const publication = publicationCommands.has(mode) ? publicationOptions(mode) : undefined;
-  const greenhouse = publication || mode === "fixtures" ? undefined : greenhouseOptions(mode);
+  const greenhouse = mode === "fixtures" || publication ? undefined : greenhouseOptions(mode);
   try {
     progress.stage = "connect";
     if (publication?.dryRun)

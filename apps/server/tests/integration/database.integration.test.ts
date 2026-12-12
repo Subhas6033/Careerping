@@ -30,6 +30,20 @@ import {
   verifyCoreIndexes,
 } from "@careerping/database";
 
+async function cleanUpTestDatabase(expectedName: string | undefined) {
+  try {
+    if (
+      expectedName &&
+      mongoose.connection.readyState === 1 &&
+      mongoose.connection.name === expectedName
+    ) {
+      await mongoose.connection.dropDatabase();
+    }
+  } finally {
+    await disconnectDB();
+  }
+}
+
 const configuredTestUri = process.env.TEST_MONGODB_URI;
 const isolated = configuredTestUri ? createIsolatedTestUri(configuredTestUri) : undefined;
 
@@ -53,14 +67,7 @@ describe.skipIf(!isolated)("MongoDB persistence integration", () => {
   });
 
   afterAll(async () => {
-    if (
-      isolated &&
-      mongoose.connection.readyState === 1 &&
-      mongoose.connection.name === isolated.databaseName
-    ) {
-      await mongoose.connection.dropDatabase();
-      await disconnectDB();
-    }
+    await cleanUpTestDatabase(isolated?.databaseName);
   }, 30_000);
 
   it("upserts companies idempotently and enforces unique source identity", async () => {
@@ -613,8 +620,7 @@ describe.skipIf(!registrationUri)("Greenhouse development registration CLI", () 
   }, 30_000);
 
   afterAll(async () => {
-    if (mongoose.connection.name === registrationDatabase) await mongoose.connection.dropDatabase();
-    await disconnectDB();
+    await cleanUpTestDatabase(registrationDatabase);
   }, 30_000);
 
   it("creates one private company and disabled source under concurrent registration", async () => {
