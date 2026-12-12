@@ -1,3 +1,12 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createDiscoveryQueue,
+  createDiscoveryWorker,
+  discoveryTick,
+} from "../src/workers/discovery.worker.js";
+import { discover } from "../src/services/collection/source-resolver.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -13,6 +22,8 @@ import {
 } from "@careerping/collectors";
 import {
   AuditLog,
+  SourceCandidate,
+  Job as StoredJob,
   Company,
   SnapshotChunk,
   Source,
@@ -149,7 +160,7 @@ async function withSource(isEnabled = true, due = true) {
   return sourceRepository.create({
     companyId: company.id,
     provider: "greenhouse",
-    externalKey: "fixture",
+    externalKey: "fixture-" + id,
     isEnabled,
     pollingIntervalSeconds: 60,
     nextCollectionAt: new Date(Date.now() + (due ? -60_000 : 3_600_000)).toISOString(),
@@ -206,6 +217,221 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
       await disconnectDB();
     }
   }, 30_000);
+
+  it.skipIf(!redisUrl)(
+    "discovers authorized catalogs and collects three private boards through BullMQ",
+    async () => {
+      if (!redisUrl) throw new Error("Dedicated Redis required");
+      const dir = await mkdtemp(join(tmpdir(), "careerping-discovery-"));
+      const path = join(dir, "policy.json");
+      const catalog = join(dir, "catalog.json");
+      const rows = ["one", "two", "three", "pending", "denied", "expired"].map((key) => ({
+        slug: "discovery-" + key,
+        name: "Synthetic " + key,
+        careerUrl: "https://job-boards.greenhouse.io/discovery-" + key,
+      }));
+      const future = new Date(Date.now() + 3600000).toISOString();
+      const policy = {
+        accessRef: "fixture-catalog",
+        accessUntil: future,
+        catalog,
+        grants: rows
+          .filter((r) => r.slug !== "discovery-pending")
+          .map(({ slug, name }) => ({
+            slug,
+            name,
+            board: slug,
+            ref: "fixture-" + slug,
+            collection: true,
+            storage: slug !== "discovery-denied",
+            revoked: false,
+            expiresAt: slug === "discovery-expired" ? "2000-01-01T00:00:00Z" : future,
+          })),
+      };
+      const prefix = "careerping-discovery-" + randomUUID();
+      const producer = createQueueClient(redisUrl, "producer");
+      const consumer = createQueueClient(redisUrl, "worker");
+      const queue = createDiscoveryQueue(
+        queueOptions(producer, prefix, {
+          attempts: 3,
+          backoffMs: 1500,
+          retentionCount: 100,
+          retentionSeconds: 3600,
+        }),
+      );
+      const worker = createDiscoveryWorker({ connection: consumer, prefix }, path, 20);
+      try {
+        await writeFile(path, JSON.stringify(policy));
+        await queue.setGlobalConcurrency(1);
+        const now = Date.now();
+        const [a, b] = await Promise.all([
+          discoveryTick(queue, 60000, now),
+          discoveryTick(queue, 60000, now),
+        ]);
+        expect(a.id).toBe(b.id);
+        // The catalog is missing on the first attempt. Supply it while the retry is delayed.
+        await expect
+          .poll(async () => (await queue.getJob(a.id!))?.attemptsMade, { timeout: 15000 })
+          .toBeGreaterThan(0);
+        await writeFile(catalog, JSON.stringify([...rows, rows[0]]));
+        await expect.poll(() => a.getState(), { timeout: 45000 }).toBe("completed");
+        expect(await SourceCandidate.countDocuments()).toBe(6);
+        expect(await SourceCandidate.countDocuments({ state: "pending" })).toBe(1);
+        expect(await SourceCandidate.countDocuments({ state: "rejected" })).toBe(2);
+        const sources = await Source.find({ discoveryGrant: { $exists: true } }).sort({
+          externalKey: 1,
+        });
+        expect(sources).toHaveLength(3);
+        expect(sources.every((s) => s.isEnabled)).toBe(true);
+        expect(await Company.countDocuments({ slug: /^discovery-/, isPublic: false })).toBe(3);
+        const first = await SourceCandidate.findOne({ board: "discovery-one" }).lean();
+        const repeat = await discover(path, 20);
+        expect(repeat).toMatchObject({ duplicates: 7, companies: 0, sources: 0, enabled: 0 });
+        expect((await SourceCandidate.findById(first?._id))?.firstDiscoveredAt).toEqual(
+          first?.firstDiscoveredAt,
+        );
+
+        let count = 1;
+        const collector = createGreenhouseCollector(
+          {
+            timeoutMs: 5000,
+            maxResponseBytes: DEFAULT_GREENHOUSE_RESPONSE_BYTES,
+            concurrency: 1,
+            requestsPerMinute: 120,
+            maxJobs: 5,
+          },
+          {
+            async read() {
+              return {
+                jobs: Array.from({ length: count }, (_, i) => ({
+                  id: i + 1,
+                  internal_job_id: i + 1,
+                  title: "Synthetic Engineer " + i,
+                  updated_at: "2026-01-01T00:00:00Z",
+                  absolute_url: "https://example.invalid/jobs/" + i,
+                })),
+                meta: { total: count },
+              };
+            },
+          },
+        );
+        const source = sources[0]!;
+        const ids = sources.map((s) => s._id);
+        await withGreenhousePipeline(redisUrl, collector, async (runNext) => {
+          expect(await runNext(source.id, 30000)).toMatchObject({ insertedCount: 1 });
+          await expect
+            .poll(() => StoredJob.countDocuments({ sourceId: { $in: ids } }), { timeout: 20000 })
+            .toBe(3);
+          const again = async () => {
+            await Source.updateOne(
+              { _id: source._id },
+              { $set: { nextCollectionAt: new Date(Date.now() - 50) } },
+            );
+            return runNext(source.id, 30000);
+          };
+          expect(await again()).toMatchObject({ insertedCount: 0, unchangedCount: 1 });
+          count = 2;
+          expect(await again()).toMatchObject({ insertedCount: 1, unchangedCount: 1 });
+        });
+        expect(await StoredJob.countDocuments({ sourceId: { $in: ids }, isPublic: false })).toBe(4);
+        const job = await jobRepository.findByExternalId(source.id, "1");
+        expect(job?.publishedAt).toBeUndefined();
+        expect(await jobRepository.findPublicById(job!.id)).toBeNull();
+
+        // Two simultaneous runs compete to register the formerly pending company.
+        const pending = rows[3]!;
+        policy.grants.push({
+          ...policy.grants[0]!,
+          slug: pending.slug,
+          name: pending.name,
+          board: pending.slug,
+        });
+        await writeFile(path, JSON.stringify(policy));
+        await Promise.all([discover(path, 20), discover(path, 20)]);
+        expect(await Source.countDocuments({ externalKey: pending.slug })).toBe(1);
+        expect(await SourceCandidate.countDocuments()).toBe(6);
+        const collision = { ...rows[0]!, slug: "discovery-conflict" };
+        policy.grants.push({ ...policy.grants[0]!, slug: collision.slug });
+        await writeFile(path, JSON.stringify(policy));
+        await writeFile(catalog, JSON.stringify([collision]));
+        expect((await discover(path, 20)).rejected).toBe(1);
+        expect(await Company.exists({ slug: collision.slug })).toBeNull();
+
+        policy.grants[0]!.revoked = true;
+        await writeFile(path, JSON.stringify(policy));
+        await writeFile(catalog, "[]");
+        expect((await discover(path, 20)).withdrawn).toBe(1);
+        expect(await Source.findById(source.id)).toMatchObject({
+          isEnabled: false,
+          publicationRevision: 1,
+        });
+        expect(await sourceRepository.enable(source.id)).toBeNull();
+        await Source.updateOne({ _id: ids[1] }, { $set: { discoveryExpiresAt: new Date(0) } });
+        expect((await sourceRepository.findById(String(ids[1])))?.isEnabled).toBe(false);
+        await expect(
+          sourceRepository.upsert({
+            companyId: String(source.companyId),
+            provider: "greenhouse",
+            externalKey: source.externalKey,
+            isEnabled: true,
+          }),
+        ).rejects.toThrow("ownership conflict");
+        await expect(
+          sourceRepository.create({
+            companyId: String(sources[1]!.companyId),
+            provider: "greenhouse",
+            externalKey: source.externalKey,
+          }),
+        ).rejects.toThrow("ownership conflict");
+
+        // A separately licensed full catalog needs no per-board operator inputs.
+        const bulk = {
+          ...policy,
+          grants: [],
+          catalogGrant: {
+            scope: "all-listed-greenhouse-boards",
+            ref: "fixture-license",
+            storage: true,
+            collection: true,
+            expiresAt: future,
+          },
+        };
+        const partner = {
+          slug: "licensed-example",
+          name: "Synthetic Licensed",
+          careerUrl: "https://boards.greenhouse.io/licensed-example",
+        };
+        await writeFile(path, JSON.stringify(bulk));
+        await writeFile(catalog, JSON.stringify([partner]));
+        expect(await discover(path, 20)).toMatchObject({ companies: 1, sources: 1, enabled: 1 });
+        const managed = await Source.findOne({ externalKey: partner.slug });
+        expect(managed?.isEnabled).toBe(true);
+        await writeFile(catalog, "[]");
+        expect((await discover(path, 20)).withdrawn).toBe(1);
+        await writeFile(catalog, JSON.stringify([partner]));
+        expect((await discover(path, 20)).enabled).toBe(1);
+        await sourceRepository.disable(managed!.id);
+        expect((await discover(path, 20)).enabled).toBe(0);
+        expect(await Source.findById(managed!.id)).toMatchObject({
+          isEnabled: false,
+          publicationRevision: 2,
+        });
+        await writeFile(path, JSON.stringify({ ...bulk, accessUntil: "2000-01-01T00:00:00Z" }));
+        await expect(discover(path, 20)).rejects.toThrow("discovery_access_expired");
+      } finally {
+        try {
+          await worker.close();
+          await queue.obliterate({ force: true });
+        } finally {
+          await queue.close();
+          producer.disconnect();
+          consumer.disconnect();
+          await rm(dir, { recursive: true, force: true });
+        }
+      }
+    },
+    180000,
+  );
 
   it("includes only due enabled sources and reserves a window once across schedulers", async () => {
     const source = await withSource();

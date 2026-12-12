@@ -6,6 +6,8 @@ import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CollectionError,
+  detectGreenhouse,
+  jsonCatalog,
   CollectorRegistry,
   createGreenhouseCollector,
   createProductionCollectorRegistry,
@@ -677,5 +679,60 @@ describe("HTTPS provider transport", () => {
         greenhouseContext.signal,
       ),
     ).rejects.toThrow(code);
+  });
+});
+
+describe("authorized catalog detection", () => {
+  const input = { name: "Synthetic Example", slug: "Synthetic_Example" };
+  it.each(["boards.greenhouse.io", "job-boards.greenhouse.io"])("recognizes %s", (host) => {
+    expect(
+      detectGreenhouse({ ...input, careerUrl: "https://" + host + "/board-1/" }),
+    ).toMatchObject({ slug: "synthetic-example", board: "board-1", provider: "greenhouse" });
+  });
+  it.each([
+    "http://boards.greenhouse.io/example",
+    "https://boards.greenhouse.io.evil.test/example",
+    "https://evil@boards.greenhouse.io/example",
+    "https://boards.greenhouse.io:443/example",
+    "https://127.0.0.1/example",
+    "https://[::1]/example",
+    "https://boards.greenhouse.io/../example",
+    "https://boards.greenhouse.io/%2e%2e/example",
+    "https://boards.greenhouse.io/example?key=token",
+    "https://boards.greenhouse.io/example/jobs/12",
+    "https://boards.greenhouse.io/-bad",
+    "https://boards.greenhouse.io/development-fixture-board",
+    "https://example.org/board",
+    "bad",
+  ])("rejects %s without probing", (careerUrl) => {
+    expect(detectGreenhouse({ ...input, careerUrl })).toBeNull();
+  });
+  it("rejects unsafe catalog locations and embedded approval fields", () => {
+    for (const location of [
+      "http://example.org/feed",
+      "https://127.1/feed",
+      "https://localhost/feed",
+      "https://user@host.test/feed",
+      "https://host.test/feed?secret=1",
+      "relative.json",
+    ])
+      expect(() => jsonCatalog(location)).toThrow();
+    expect(
+      detectGreenhouse({
+        ...input,
+        careerUrl: "https://boards.greenhouse.io/example",
+        collection: true,
+      }),
+    ).toBeNull();
+  });
+  it("requires an operator policy for either discovery role", () => {
+    const input = { MONGODB_URI: "mongodb://localhost/test", REDIS_URL: "redis://localhost:6380" };
+    expect(workerSchema.parse(input).SOURCE_DISCOVERY_WORKER_ENABLED).toBe(false);
+    expect(
+      workerSchema.safeParse({ ...input, SOURCE_DISCOVERY_SCHEDULER_ENABLED: "true" }).success,
+    ).toBe(false);
+    expect(
+      workerSchema.safeParse({ ...input, SOURCE_DISCOVERY_WORKER_ENABLED: "true" }).success,
+    ).toBe(false);
   });
 });

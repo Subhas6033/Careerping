@@ -85,8 +85,12 @@ export function collectionProcessor(
         } catch {
           throw new CollectionError("invalid_configuration", false);
         }
+        const authorizedUntil = Math.min(
+          deadline.getTime(),
+          active.discoveryExpiresAt?.getTime() ?? Infinity,
+        );
         const timeout = AbortSignal.timeout(
-          Math.max(1, Math.min(COLLECTOR_TIMEOUT_MS, deadline.getTime() - Date.now())),
+          Math.max(1, Math.min(COLLECTOR_TIMEOUT_MS, authorizedUntil - Date.now())),
         );
         const signal = workerSignal ? AbortSignal.any([workerSignal, timeout]) : timeout;
         const manifest = await collector
@@ -100,6 +104,11 @@ export function collectionProcessor(
             if (signal.aborted) throw new CollectionError("collection_interrupted", true);
             return prepareManifest(payload, source, snapshot);
           });
+        if (
+          active.discoveryGrant &&
+          !(await sourceRepository.getCollectionWindow(sourceId))?.isEnabled
+        )
+          throw new CollectionError("collection_interrupted", true);
         if (
           !(await sourceLogRepository.publishManifest(
             sourceId,

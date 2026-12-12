@@ -13,6 +13,11 @@ export const workerSchema = z
   .object({
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 
+    SOURCE_DISCOVERY_SCHEDULER_ENABLED: enabled,
+    SOURCE_DISCOVERY_WORKER_ENABLED: enabled,
+    SOURCE_DISCOVERY_POLICY_FILE: z.string().default(""),
+    SOURCE_DISCOVERY_INTERVAL_MS: integer(60000, 86400000, 3600000),
+    SOURCE_DISCOVERY_BATCH_SIZE: integer(1, 500, 100),
     COLLECTION_SCHEDULER_ENABLED: enabled,
     COLLECTION_WORKER_ENABLED: enabled,
     PROCESSING_WORKER_ENABLED: enabled,
@@ -40,6 +45,12 @@ export const workerSchema = z
     DEFAULT_POLLING_INTERVAL_MS: z.coerce.number().int().min(1000).default(300000),
   })
   .merge(databaseSchema)
-  .merge(redisSchema);
+  .merge(redisSchema)
+  .refine(
+    (env) =>
+      !(env.SOURCE_DISCOVERY_SCHEDULER_ENABLED || env.SOURCE_DISCOVERY_WORKER_ENABLED) ||
+      env.SOURCE_DISCOVERY_POLICY_FILE.startsWith("/"),
+    { path: ["SOURCE_DISCOVERY_POLICY_FILE"] },
+  );
 
 export type WorkerEnv = z.infer<typeof workerSchema>;

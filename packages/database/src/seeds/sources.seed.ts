@@ -6,8 +6,8 @@ import {
   type DiscoveredJobInput,
 } from "@careerping/shared";
 import mongoose from "mongoose";
-import { isDuplicateKeyError } from "../utils/duplicate-key.js";
-import { companyRepository } from "../repositories/company.repository.js";
+import { assertGreenhouseConfiguration } from "../repositories/greenhouse-registration.js";
+export { registerGreenhouse as registerGreenhouseDevelopmentSource } from "../repositories/greenhouse-registration.js";
 import { Company, Job } from "../models/index.js";
 import { jobRepository } from "../repositories/job.repository.js";
 import { sourceRepository } from "../repositories/source.repository.js";
@@ -42,47 +42,6 @@ export function developmentCompanyName(slug: string, suppliedName: string | unde
   return name.data;
 }
 
-export async function registerGreenhouseDevelopmentSource(
-  slug: string,
-  name: string,
-  board: string,
-) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      // Each retry constructs fresh documents. Avoid Mongoose rollback tracking,
-      // which attempts to restore __v on the strict providerConfig subdocument.
-      return await mongoose.connection.getClient().withSession((session) =>
-        session.withTransaction(async () => {
-          const company = await companyRepository.createOrReuseBySlug(
-            { slug, name, isActive: true },
-            session,
-          );
-          const source = await sourceRepository.registerGreenhouse(
-            company.company.id,
-            board,
-            session,
-          );
-          assertGreenhouseConfiguration(source.source, board);
-          return {
-            company: company.company,
-            source: source.source,
-            companyCreated: company.created,
-            sourceCreated: source.created,
-          };
-        }),
-      );
-    } catch (error) {
-      // A duplicate aborts the transaction. Re-read both identities in a fresh snapshot.
-      if (!isDuplicateKeyError(error)) throw error;
-      if (attempt === 3)
-        throw new Error(
-          "Development Greenhouse registration could not resolve an identity collision",
-          { cause: error },
-        );
-    }
-  }
-}
-
 export async function manageGreenhouseDevelopmentSource(
   mode: string,
   company: CompanyDto,
@@ -97,22 +56,6 @@ export async function manageGreenhouseDevelopmentSource(
   if (mode === "disable-greenhouse") return sourceRepository.disable(existing.id);
   if (mode === "inspect-greenhouse") return existing;
   throw new Error("Unsupported development source command");
-}
-
-function assertGreenhouseConfiguration(
-  source: Awaited<ReturnType<typeof sourceRepository.create>>,
-  board: string,
-): void {
-  if (
-    source.endpointUrl ||
-    source.providerConfig?.tenantIdentifier !== undefined ||
-    source.providerConfig?.apiVersion !== undefined ||
-    source.providerConfig?.resourcePath !== undefined ||
-    (source.providerConfig?.boardIdentifier !== undefined &&
-      source.providerConfig.boardIdentifier !== board)
-  ) {
-    throw new Error("Development Greenhouse source has incompatible endpoint configuration");
-  }
 }
 
 export async function seedDevelopmentJobs(

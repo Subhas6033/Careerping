@@ -1,6 +1,22 @@
-import { AuditLog, Company, Job, SnapshotChunk, Source, SourceLog } from "../models/index.js";
+import {
+  AuditLog,
+  Company,
+  Job,
+  SnapshotChunk,
+  Source,
+  SourceCandidate,
+  SourceLog,
+} from "../models/index.js";
 
-const CORE_MODELS = [Company, Source, Job, SourceLog, SnapshotChunk, AuditLog] as const;
+const CORE_MODELS = [
+  Company,
+  Source,
+  Job,
+  SourceCandidate,
+  SourceLog,
+  SnapshotChunk,
+  AuditLog,
+] as const;
 
 export interface IndexVerification {
   model: string;

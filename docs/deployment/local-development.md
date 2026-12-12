@@ -363,3 +363,130 @@ pnpm --filter @careerping/web exec playwright test tests/e2e/jobs.spec.ts --work
 git diff --check
 git diff --stat
 ```
+
+## Automatic source discovery
+
+Use one dedicated development database and private Redis instance per policy. Start with the collection roles off. The operator supplies a legally accessible JSON snapshot and stores the policy outside the repository, writable only by trusted operators. The feed must not control the policy path or permission fields. All replicas must read the same policy. The [architecture](../architecture/job-collection.md#automatic-source-discovery) describes failure and withdrawal behavior.
+
+### Input and authorization
+
+The catalog is a JSON array. This example describes **synthetic data only**. Never configure the real collector to poll illustrative tokens.
+
+```json
+[
+  {
+    "slug": "synthetic-directory-entry",
+    "name": "Synthetic Directory Entry",
+    "website": "https://example.invalid/",
+    "careerUrl": "https://boards.greenhouse.io/synthetic-directory-entry"
+  }
+]
+```
+
+Only `website` is optional. Use a stable employer slug from the directory. The current adapter consumes one complete snapshot of up to the configured number of rows. Use an absolute catalog filename or an explicitly approved credential-free HTTPS JSON URL. The adapter has no authentication integration. For authenticated providers, use a separately authorized local export. Never include tokens or secrets in URLs or references.
+
+To configure discovery-only access, run this in Bash with a genuine access reference and UTC expiry. Supply the actual catalog location. The generated policy contains no collection grants.
+
+```bash
+cd ~/Desktop/CareerPing
+umask 077
+mkdir -p "$HOME/.config/careerping"
+export SOURCE_DISCOVERY_POLICY_FILE="$HOME/.config/careerping/discovery.json"
+read -r -p 'Approved catalog location: ' CATALOG
+read -r -p 'Discovery access reference: ' ACCESS_REF
+read -r -p 'Discovery expiry (ISO UTC): ' ACCESS_UNTIL
+export CATALOG ACCESS_REF ACCESS_UNTIL
+node --input-type=module <<'JS'
+import {writeFileSync} from "node:fs";
+const e = process.env;
+writeFileSync(e.SOURCE_DISCOVERY_POLICY_FILE, JSON.stringify({
+  catalog: e.CATALOG, accessRef: e.ACCESS_REF, accessUntil: e.ACCESS_UNTIL, grants: []
+}, null, 2), { flag: "wx", mode: 0o600 });
+JS
+```
+
+The exclusive write protects existing policy files. Replace updates atomically on the same filesystem. References are non-secret identifiers of 1–80 letters, digits, dots, underscores or hyphens starting with an alphanumeric character. Use exactly one of these modes.
+
+1. **Discovery only** leaves `grants` empty and omits `catalogGrant`.
+2. **Individually authorized boards** populate `grants` from the trusted rights register. Each element has `slug`, `name`, `board`, `ref`, `collection`, `storage`, `expiresAt` and optional `revoked`. Identity must match the catalog. The two permissions and revocation flag are booleans. Both permissions must be true, revocation false and expiry in the future.
+3. **Licensed complete snapshot** keeps `grants` empty and adds the following top-level field. Use this only with explicit permission covering collection and storage for every listed Greenhouse board. Replace the placeholders with genuine values. It requires no per-employer token input.
+
+```json
+{
+  "catalogGrant": {
+    "scope": "all-listed-greenhouse-boards",
+    "ref": "<actual-agreement-reference>",
+    "collection": true,
+    "storage": true,
+    "expiresAt": "<actual-ISO-UTC-expiry>",
+    "revoked": false
+  }
+}
+```
+
+### Run and inspect
+
+From the repository root, use the same validated development URI and Redis settings in each service terminal. Load the URI privately and verify the database path as in [registration](#register-an-authorized-greenhouse-board). Omit all manual board variables.
+
+```bash
+docker compose up -d redis
+redis-cli -p 6380 ping
+pnpm exec turbo run build --filter=@careerping/workers --filter=@careerping/server
+export NODE_ENV=development REDIS_URL=redis://127.0.0.1:6380
+export MONGODB_URI="${DEV_MONGODB_URI:?Set the dedicated development URI}"
+export SOURCE_DISCOVERY_POLICY_FILE="$HOME/.config/careerping/discovery.json"
+export SOURCE_DISCOVERY_INTERVAL_MS=3600000 SOURCE_DISCOVERY_BATCH_SIZE=100
+SOURCE_DISCOVERY_SCHEDULER_ENABLED=true SOURCE_DISCOVERY_WORKER_ENABLED=true \
+COLLECTION_SCHEDULER_ENABLED=false COLLECTION_WORKER_ENABLED=false PROCESSING_WORKER_ENABLED=false \
+pnpm --filter @careerping/workers start
+```
+
+The two discovery roles may also run separately. Each process needs the trusted file. Defaults are disabled, one hour and 100 rows. Intervals range from 60000 to 86400000 ms, batch sizes from 1 to 500. Each run emits counts and elapsed milliseconds. Inspect the dedicated database without dumping grants or raw data.
+
+```bash
+pnpm --filter @careerping/database exec node --input-type=module -e '
+  import {connectDB, disconnectDB, mongoUriForDatabase, SourceCandidate, Company, Source, Job} from "@careerping/database";
+  try {
+    const url = new URL(process.env.DEV_MONGODB_URI);
+    const db = url.pathname.slice(1);
+    if (!/^careerping_dev(?:_[a-z0-9_-]+)?$/i.test(db)) throw Error();
+    for (const [k,v] of url.searchParams) if (k.toLowerCase() === "dbname" && v !== db) throw Error();
+    const c = await connectDB(mongoUriForDatabase(url.href, db));
+    if (c.name !== db) throw Error();
+    console.table(await SourceCandidate.find().sort({lastDiscoveredAt:-1}).limit(50)
+      .select("-_id slug board state authorization validated failure retryable expiresAt sourceId").lean());
+    console.table(await Company.find().limit(50).select("slug isPublic").lean());
+    console.table(await Source.find().limit(50).select("companyId provider externalKey isEnabled discoveryExpiresAt status").lean());
+    console.table(await Job.aggregate([{ $group: { _id: "$sourceId", stored: { $sum: 1 } } }, { $limit: 50 }]));
+  } catch { console.error("Discovery inspection failed"); process.exitCode = 1; }
+  finally { await disconnectDB(); }
+'
+```
+
+After verifying the enabled sources and permissions, run each service in its own terminal with the same database and Redis exports. Leave discovery running for periodic reconciliation.
+
+```bash
+COLLECTION_SCHEDULER_ENABLED=true COLLECTION_WORKER_ENABLED=true PROCESSING_WORKER_ENABLED=true \
+SOURCE_DISCOVERY_SCHEDULER_ENABLED=false SOURCE_DISCOVERY_WORKER_ENABLED=false \
+pnpm --filter @careerping/workers start
+
+CLIENT_URL=http://localhost:3000 PORT=5000 pnpm --filter @careerping/server start
+
+curl -fsS http://localhost:5000/api/v1/health
+curl -fsS http://localhost:5000/api/v1/jobs
+curl -fsS http://localhost:5000/api/v1/companies
+```
+
+Private jobs are absent from public responses. Follow [publication review](#publication-review) only with independent redistribution rights. To withdraw a grant, mark it revoked or remove it and verify disablement after reconciliation. For urgent action use the existing `disable-greenhouse` command with the exact company slug and board. Stopping discovery alone does not withdraw grants.
+
+For deterministic verification, use the [isolated test exports](#verification), including `TEST_COLLECTION_TIMEOUT_MS=600000` for Atlas, and the build above.
+
+```bash
+pnpm --filter @careerping/workers exec vitest run tests/collection.integration.test.ts -t "discovers authorized"
+pnpm exec turbo run lint --force
+pnpm exec turbo run typecheck --force
+pnpm exec turbo run test --force
+pnpm exec turbo run build --force
+git diff --check
+git diff --stat
+```

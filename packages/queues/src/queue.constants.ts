@@ -1,4 +1,5 @@
 export const QUEUE_NAMES = {
+  DISCOVERY: "source-discovery",
   COLLECTION: "job-collection",
   PROCESSING: "job-processing",
   MATCHING: "job-matching",

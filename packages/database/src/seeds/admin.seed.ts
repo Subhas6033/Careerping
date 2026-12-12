@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import mongoose, { type ClientSession } from "mongoose";
 import { greenhouseBoardTokenSchema } from "@careerping/shared";
-import { AuditLog, Company, Job, Source } from "../models/index.js";
+import { AuditLog, Company, Job, Source, currentGrant, grantActive } from "../models/index.js";
 import { appendPublicationEvent } from "../repositories/audit-log.repository.js";
 import { isValidObjectId, parseObjectId } from "../utils/object-id.js";
 
@@ -152,6 +152,7 @@ async function review(entry: Entry, options: Options, session: ClientSession) {
       const config = source?.providerConfig;
       if (
         !source?.isEnabled ||
+        !grantActive(source) ||
         !source.companyId.equals(job.companyId) ||
         source.provider !== "greenhouse" ||
         !greenhouseBoardTokenSchema.safeParse(source.externalKey).success ||
@@ -218,7 +219,10 @@ async function review(entry: Entry, options: Options, session: ClientSession) {
       (!job ||
         (job.status === "active" &&
           (job.approvedSourceRevision === undefined ||
-            (currentBinding && !!source?.isEnabled && source.companyId.equals(job.companyId))))),
+            (currentBinding &&
+              !!source?.isEnabled &&
+              grantActive(source) &&
+              source.companyId.equals(job.companyId))))),
     ...(!options.job && company && !unchanged && !reasons.length
       ? {
           jobsToWithdraw: await Job.countDocuments({ companyId: id, isPublic: true }).session(
@@ -271,7 +275,7 @@ async function applyReview(
         flags,
       );
       const binding = await Source.updateOne(
-        { _id: source._id, companyId: company._id, isEnabled: true },
+        { _id: source._id, companyId: company._id, ...currentGrant(), isEnabled: true },
         { $inc: { __v: 1 } },
         flags,
       );

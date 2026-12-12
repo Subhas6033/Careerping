@@ -15,6 +15,9 @@ export interface SourceRecord {
   externalKey: string;
   endpointUrl?: string;
   publicationRevision?: number;
+  discoveryGrant?: string;
+  discoverySuspended?: boolean;
+  discoveryExpiresAt?: Date;
   isEnabled: boolean;
   status: SourceStatus;
   pollingIntervalSeconds: number;
@@ -54,6 +57,9 @@ const sourceSchema = new Schema<SourceRecord>(
     externalKey: { type: String, required: true, trim: true, minlength: 1, maxlength: 200 },
     endpointUrl: { type: String, trim: true, maxlength: 2048, validate: endpointValidator },
     publicationRevision: Number,
+    discoveryGrant: String,
+    discoverySuspended: Boolean,
+    discoveryExpiresAt: Date,
     isEnabled: { type: Boolean, default: false, required: true },
     status: {
       type: String,
@@ -141,6 +147,13 @@ sourceSchema.index(
   { companyId: 1, provider: 1, externalKey: 1 },
   { unique: true, name: "source_identity_unique" },
 );
+sourceSchema.index(
+  { discoveryGrant: 1, isEnabled: 1 },
+  {
+    name: "source_discovery_grant",
+    partialFilterExpression: { discoveryGrant: { $exists: true } },
+  },
+);
 sourceSchema.index({ isEnabled: 1, nextCollectionAt: 1, _id: 1 }, { name: "source_due_schedule" });
 sourceSchema.index(
   { isEnabled: 1, "collectionWindow.scheduledAt": 1, nextCollectionAt: 1, _id: 1 },
@@ -158,3 +171,15 @@ sourceSchema.index({ status: 1, lastCheckedAt: -1 }, { name: "source_health_hist
 export const Source =
   (mongoose.models.Source as SourceModelType | undefined) ??
   model<SourceRecord>("Source", sourceSchema);
+
+// Legacy/manual sources retain their original eligibility.
+export function currentGrant(now = new Date()) {
+  return { $or: [{ discoveryGrant: { $exists: false } }, { discoveryExpiresAt: { $gt: now } }] };
+}
+
+export function grantActive(source: Pick<SourceRecord, "discoveryGrant" | "discoveryExpiresAt">) {
+  return (
+    source.discoveryGrant === undefined ||
+    (!!source.discoveryExpiresAt && source.discoveryExpiresAt > new Date())
+  );
+}

@@ -219,3 +219,27 @@ The final check found no API, registration or publication test databases and no 
 Local targeted integration ran 46 server and 23 worker tests successfully. The live smoke was skipped. The temporary replica set stopped. The disposable browser database initially retained an empty jobs collection after a Mongoose cleanup connection. A native client verified its exact name and empty contents, removed it and confirmed absence. Avoid initializing models in standalone cleanup clients. Keep the suites’ exact identity guards and finally blocks.
 
 Next milestone is candidate discovery from permitted inputs. Keep candidates disabled pending ownership and permission checks. Real collection still requires board-specific collection and storage permission. Public release requires independent redistribution permission and reviewed content.
+
+## Phase 5.1.4 · Automatic source discovery · 12 December 2026
+
+Started on `feat/automated-source-discovery` at PR #8 (`4c79100`). The operator reported two synthetic companies and two disabled sources sharing `development-fixture-board` in `careerping_dev`, ten jobs, six public active jobs and two private jobs. No real employer or persistent real collection was established. This phase left that database and those records alone.
+
+- Added a typed JSON catalog provider for approved local exports and credential-free HTTPS snapshots, strict Greenhouse board-root detection and bounded secure transport. Discovery runs outside Express.
+- Added indexed candidate evidence and status tracking. Separate operator policy grants cover exact company/board identities or a licensed complete catalog. Activation requires both collection and storage rights. Policy withdrawal suspends managed sources and invalidates publication revisions. Operator-disabled and manual sources retain independent control.
+- Shared the transactional Greenhouse registration function between the CLI and discovery. Company metadata and source reservations are preserved. Collection still uses the existing scheduler, manifests and transactional processing receipts. Publication remains private by default and requires separate approval.
+- Added independent opt-in discovery scheduler and worker roles. One catalog run executes at a time per Redis queue. Deterministic interval jobs, retry backoff, current policy reads and idempotent replay support recovery. No new dependencies or folders.
+- See [architecture](docs/architecture/job-collection.md#automatic-source-discovery) and [configuration, startup, inspection and verification](docs/deployment/local-development.md#automatic-source-discovery).
+
+### Verification evidence
+
+The deterministic integration case exercised an initial failed feed read, delayed BullMQ retry and seven rows with six distinct candidates. Three synthetic companies and three enabled sources were registered, one candidate stayed pending and two were denied (missing storage permission and expiry). All three boards produced private jobs. Repeating discovery created no duplicates. An identical recollection inserted zero. A subsequent two-post snapshot inserted one and preserved the first. Four private observations were verified across the three boards. Concurrent approval of the pending company produced one source. A conflicting owner rolled back. The extended case also checked catalog-wide licensing, membership withdrawal, operator disablement and expired access.
+
+The compiled service ran against a disposable local MongoDB 8 replica set with discovery roles enabled and collection roles off. One pending candidate produced zero sources and zero jobs. SIGTERM stopped the service cleanly.
+
+Forced lint passed 12/12 tasks, typecheck 21/21 and build 12/12. Final forced local tests passed 12/12 tasks with 205 cases (8 web, 77 server, 120 worker) and one skipped live smoke. Six existing intercepted Chromium cases passed. The seeded API-connected browser cases were not rerun in this phase.
+
+The expanded discovery case passed independently on Atlas with private Redis on 6380. The targeted run selected one test and excluded 24. The full Atlas run started before the final policy and storage refinements and passed 12/12 tasks, 205 cases with the live smoke skipped. The targeted Atlas rerun exercised those final changes. The full Atlas run used a 600000 ms fixture budget. Its large-board fixture committed 727 inserts in 247.015 seconds and 727 unchanged observations in 242.209 seconds with no stale or failed observations. The discovery test reuses the existing 34-byte worker database name and exact cleanup guard.
+
+The local replica sets and temporary Redis process stopped. No test queue prefixes remained. The one remaining Atlas test-pattern database held 17 run IDs, none matching this session. It was left untouched. Git whitespace and conflict-marker checks were clean.
+
+No remote feed credentials, real catalog agreement or employer authorization was supplied. No live employer calls or real publication were attempted. The next milestone is Phase 5.1.5, separately authorized publication policy evaluation, beginning with audited dry runs. A licensed input and a controlled employer pilot remain operational prerequisites for real coverage.
