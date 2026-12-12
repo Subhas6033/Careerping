@@ -15,7 +15,7 @@ import mongoose from "mongoose";
 import { Types, type ClientSession, type PipelineStage } from "mongoose";
 import { Company } from "../models/company.model.js";
 import { Job, type JobRecord } from "../models/job.model.js";
-import { Source } from "../models/source.model.js";
+import { Source, currentGrant } from "../models/source.model.js";
 import { SourceLog, SourceLogStatus } from "../models/source-log.model.js";
 import { canonicalizeUrl, safePublicUrl } from "../utils/canonical-url.js";
 import { hashJobContent } from "../utils/content-hash.js";
@@ -463,10 +463,11 @@ async function validateCollectionJobSource(
   const [source] = await Source.aggregate<{
     companyId: Types.ObjectId;
     isEnabled: boolean;
+    discoveryGrant?: string;
     collectionWindow?: { scheduledAt: Date; deadline?: Date };
     companyExists: boolean;
   }>([
-    { $match: { _id: sourceId } },
+    { $match: { _id: sourceId, ...currentGrant() } },
     {
       $lookup: {
         from: Company.collection.name,
@@ -479,6 +480,7 @@ async function validateCollectionJobSource(
       $project: {
         companyId: 1,
         isEnabled: 1,
+        discoveryGrant: 1,
         collectionWindow: 1,
         companyExists: { $gt: [{ $size: "$owner" }, 0] },
       },
@@ -496,6 +498,20 @@ async function validateCollectionJobSource(
   if (!source.companyId.equals(companyId))
     throw new TypeError("Job source does not belong to the supplied company");
   if (!source.companyExists) throw new TypeError("Job company does not exist");
+  if (source.discoveryGrant) {
+    // Serialize storage with policy withdrawal even under snapshot isolation.
+    const binding = await Source.updateOne(
+      {
+        _id: sourceId,
+        discoveryGrant: source.discoveryGrant,
+        isEnabled: true,
+        discoveryExpiresAt: { $gt: new Date() },
+      },
+      { $inc: { __v: 1 } },
+      { session, timestamps: false },
+    );
+    if (!binding.modifiedCount) throw new InactiveCollectionWindowError();
+  }
 }
 
 const publicJobFilter = { status: JobStatus.ACTIVE, isPublic: true };
@@ -548,7 +564,7 @@ function publicCompanyJoin(): PipelineStage[] {
         foreignField: "_id",
         as: "approvalSource",
         pipeline: [
-          { $match: { isEnabled: true } },
+          { $match: { isEnabled: true, ...currentGrant() } },
           { $project: { companyId: 1, publicationRevision: 1 } },
         ],
       },

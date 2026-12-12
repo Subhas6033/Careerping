@@ -8,8 +8,14 @@ import {
 } from "@careerping/shared";
 import { Types, type ClientSession } from "mongoose";
 import { Company } from "../models/company.model.js";
-import { Source, type SourceRecord, type CollectionWindow } from "../models/source.model.js";
-import { isDuplicateKeyError } from "../utils/duplicate-key.js";
+import {
+  Source,
+  currentGrant,
+  grantActive,
+  type SourceRecord,
+  type CollectionWindow,
+} from "../models/source.model.js";
+import { isDuplicateKeyError, RegistrationConflict } from "../utils/duplicate-key.js";
 import { parseObjectId } from "../utils/object-id.js";
 import { sanitizeError } from "../utils/safe-error.js";
 
@@ -30,6 +36,42 @@ export interface DueSource {
   providerConfig?: SourceRecord["providerConfig"];
 }
 
+function boardId(board: string) {
+  return createHash("sha256")
+    .update("greenhouse:" + board)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+// Generic repository callers must contend on the same insert ID as the CLI.
+// Preserve legacy IDs on updates and the explicitly disabled shared fixture.
+async function insertIdentity(value: SourceInput, companyId: Types.ObjectId) {
+  if (value.provider !== "greenhouse") return {};
+  const board = greenhouseBoardTokenSchema.parse(value.externalKey);
+  if (board.toLowerCase() === "development-fixture-board") {
+    if (value.isEnabled) throw new RegistrationConflict("Reserved fixture identity");
+    return {};
+  }
+  const keys = [board, value.providerConfig?.boardIdentifier ?? board];
+  const conflict = await Source.exists({
+    provider: "greenhouse",
+    $and: [
+      {
+        $or: [{ externalKey: { $in: keys } }, { "providerConfig.boardIdentifier": { $in: keys } }],
+      },
+      {
+        $or: [
+          { companyId: { $ne: companyId } },
+          { externalKey: { $ne: board } },
+          { discoveryGrant: { $exists: true } },
+        ],
+      },
+    ],
+  });
+  if (conflict) throw new RegistrationConflict("Greenhouse board ownership conflict");
+  return { _id: boardId(board) };
+}
+
 export const sourceRepository = {
   async create(input: SourceInput): Promise<SourceDto> {
     const value = sourceSchema.parse(input);
@@ -38,6 +80,7 @@ export const sourceRepository = {
       throw new TypeError("Source company does not exist");
     const source = await Source.create({
       ...value,
+      ...(await insertIdentity(value, companyId)),
       companyId,
       nextCollectionAt: parseDate(value.nextCollectionAt),
     });
@@ -63,19 +106,20 @@ export const sourceRepository = {
       existing.length > 1 ||
       existing.some((source) => !source.companyId.equals(identity.companyId))
     )
-      throw new Error("Development Greenhouse board is already associated with another company");
+      throw new RegistrationConflict(
+        "Development Greenhouse board is already associated with another company",
+      );
 
     const source = existing[0];
     if (source && source.externalKey !== board)
-      throw new Error("Development Greenhouse board conflicts with an existing external key");
+      throw new RegistrationConflict(
+        "Development Greenhouse board conflicts with an existing external key",
+      );
     if (source) return { source: toSourceDto(source), created: false };
 
     // The existing compound index scopes identity to a company. A stable insert ID
     // makes competing registrations of the same board contend across company slugs.
-    const id = createHash("sha256")
-      .update("greenhouse:" + board)
-      .digest("hex")
-      .slice(0, 24);
+    const id = boardId(board);
     const registered = new Source({
       ...identity,
       _id: id,
@@ -91,7 +135,13 @@ export const sourceRepository = {
     const companyId = parseObjectId(value.companyId, "companyId");
     if (!(await Company.exists({ _id: companyId })))
       throw new TypeError("Source company does not exist");
-    const identity = { companyId, provider: value.provider, externalKey: value.externalKey };
+    const insert = await insertIdentity(value, companyId);
+    const identity = {
+      companyId,
+      provider: value.provider,
+      externalKey: value.externalKey,
+      discoveryGrant: { $exists: false },
+    };
     const revision = value.isEnabled ? {} : { $inc: { publicationRevision: 1 } };
     const set = {
       endpointUrl: value.endpointUrl,
@@ -103,7 +153,7 @@ export const sourceRepository = {
     try {
       await Source.updateOne(
         identity,
-        { ...revision, $set: set, $setOnInsert: { status: SourceStatus.UNKNOWN } },
+        { ...revision, $set: set, $setOnInsert: { ...insert, status: SourceStatus.UNKNOWN } },
         { upsert: true, runValidators: true },
       );
     } catch (error) {
@@ -136,7 +186,7 @@ export const sourceRepository = {
   async listByCompany(companyId: string): Promise<SourceDto[]> {
     const sources = await Source.find({ companyId: parseObjectId(companyId, "companyId") })
       .select(
-        "companyId provider externalKey endpointUrl isEnabled status pollingIntervalSeconds nextCollectionAt lastCheckedAt lastSuccessfulAt consecutiveFailures lastError providerConfig createdAt updatedAt",
+        "companyId provider externalKey endpointUrl isEnabled discoveryGrant discoveryExpiresAt status pollingIntervalSeconds nextCollectionAt lastCheckedAt lastSuccessfulAt consecutiveFailures lastError providerConfig createdAt updatedAt",
       )
       .sort({ provider: 1, externalKey: 1, _id: 1 })
       .lean();
@@ -147,7 +197,11 @@ export const sourceRepository = {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_DUE_SOURCE_BATCH)
       throw new RangeError(`limit must be between 1 and ${MAX_DUE_SOURCE_BATCH}`);
     if (!Number.isFinite(now.getTime())) throw new TypeError("now must be a valid date");
-    const sources = await Source.find({ isEnabled: true, nextCollectionAt: { $lte: now } })
+    const sources = await Source.find({
+      ...currentGrant(now),
+      isEnabled: true,
+      nextCollectionAt: { $lte: now },
+    })
       .select("companyId provider externalKey endpointUrl pollingIntervalSeconds providerConfig")
       .sort({ nextCollectionAt: 1, _id: 1 })
       .limit(limit)
@@ -169,6 +223,7 @@ export const sourceRepository = {
     }
     const [due, recovery] = await Promise.all([
       Source.find({
+        ...currentGrant(now),
         isEnabled: true,
         nextCollectionAt: { $lte: now },
         "collectionWindow.scheduledAt": null,
@@ -214,7 +269,12 @@ export const sourceRepository = {
               "collectionWindow.scheduledAt": existing.scheduledAt,
               "collectionWindow.reviewAt": dueAt,
             }
-          : { isEnabled: true, nextCollectionAt: dueAt, collectionWindow: { $exists: false } }),
+          : {
+              ...currentGrant(now),
+              isEnabled: true,
+              nextCollectionAt: dueAt,
+              collectionWindow: { $exists: false },
+            }),
       },
       {
         $set: existing
@@ -229,13 +289,18 @@ export const sourceRepository = {
   },
 
   async getCollectionWindow(id: string) {
-    return Source.findById(parseObjectId(id)).select("collectionWindow isEnabled").lean();
+    const state = await Source.findById(parseObjectId(id))
+      .select("collectionWindow isEnabled discoveryExpiresAt discoveryGrant")
+      .lean();
+    if (state && !grantActive(state)) state.isEnabled = false;
+    return state;
   },
 
   async beginCollectionWindow(id: string, scheduledAt: Date, deadline: Date) {
     await Source.updateOne(
       {
         _id: parseObjectId(id),
+        ...currentGrant(),
         isEnabled: true,
         "collectionWindow.scheduledAt": scheduledAt,
         "collectionWindow.deadline": { $exists: false },
@@ -314,8 +379,12 @@ export const sourceRepository = {
   },
 
   async enable(id: string): Promise<SourceDto | null> {
-    const source = await Source.findByIdAndUpdate(
-      parseObjectId(id),
+    const source = await Source.findOneAndUpdate(
+      {
+        _id: parseObjectId(id),
+        discoveryGrant: { $exists: false },
+        externalKey: { $ne: "development-fixture-board" },
+      },
       { $set: { isEnabled: true } },
       { returnDocument: "after" },
     );
@@ -325,7 +394,11 @@ export const sourceRepository = {
   async disable(id: string): Promise<SourceDto | null> {
     const source = await Source.findByIdAndUpdate(
       parseObjectId(id),
-      { $set: { isEnabled: false }, $inc: { publicationRevision: 1 } },
+      {
+        $set: { isEnabled: false },
+        $unset: { discoverySuspended: 1 },
+        $inc: { publicationRevision: 1 },
+      },
       { returnDocument: "after" },
     );
     return source ? toSourceDto(source) : null;
@@ -365,7 +438,7 @@ function toSourceDto(record: SourceRecord & { _id: Types.ObjectId }): SourceDto 
     provider: record.provider,
     externalKey: record.externalKey,
     ...(record.endpointUrl ? { endpointUrl: record.endpointUrl } : {}),
-    isEnabled: record.isEnabled,
+    isEnabled: record.isEnabled && grantActive(record),
     status: record.status,
     pollingIntervalSeconds: record.pollingIntervalSeconds,
     consecutiveFailures: record.consecutiveFailures,

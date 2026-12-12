@@ -1,3 +1,4 @@
+import { RegistrationConflict } from "../utils/duplicate-key.js";
 import { companySlugSchema } from "@careerping/shared";
 import { companyRepository } from "../repositories/company.repository.js";
 import { pathToFileURL } from "node:url";
@@ -210,7 +211,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       else if (process.argv[2]?.endsWith("-greenhouse")) {
         const message =
           error instanceof Error &&
-          error.constructor === Error &&
+          (error.constructor === Error || error instanceof RegistrationConflict) &&
           /^(Set GREENHOUSE|Explicit development|Development company|Development Greenhouse|Development source|Unsupported development|DEV_MONGODB_URI|Seed command)/.test(
             error.message,
           )

@@ -1,7 +1,12 @@
 import "dotenv/config";
 import { createProductionCollectorRegistry } from "@careerping/collectors";
 import { workerSchema } from "@careerping/config";
-import { connectDB, disconnectDB, initializeCoreIndexes } from "@careerping/database";
+import {
+  connectDB,
+  disconnectDB,
+  initializeCoreIndexes,
+  mongoUriForDatabase,
+} from "@careerping/database";
 import { logger } from "@careerping/logger";
 import {
   QUEUE_NAMES,
@@ -13,6 +18,12 @@ import {
   queueOptions,
 } from "@careerping/queues";
 import { createQueueClient } from "@careerping/redis";
+import {
+  createDiscoveryQueue,
+  createDiscoveryWorker,
+  startDiscoveryScheduler,
+} from "./workers/discovery.worker.js";
+import { loadDiscoveryPolicy } from "./services/collection/source-resolver.js";
 import type { Worker } from "bullmq";
 import { startCollectionScheduler } from "./schedulers/collection.scheduler.js";
 import { drainWorkerResources, withinDeadline } from "./utils/shutdown.js";
@@ -32,12 +43,15 @@ const prefix = "careerping";
 const workers: Worker<unknown, void>[] = [];
 const queues: { close(): Promise<void> }[] = [];
 const clients: ReturnType<typeof createQueueClient>[] = [];
+let discoveryScheduler: ReturnType<typeof startDiscoveryScheduler> | undefined;
 let scheduler: ReturnType<typeof startCollectionScheduler> | undefined;
 let idle: ReturnType<typeof setInterval> | undefined;
 let stopping = false;
 let databaseStarted = false;
 let startupStage = "configuration";
 const roles = {
+  discoveryScheduler: env.SOURCE_DISCOVERY_SCHEDULER_ENABLED,
+  discoveryWorker: env.SOURCE_DISCOVERY_WORKER_ENABLED,
   scheduler: env.COLLECTION_SCHEDULER_ENABLED,
   collection: env.COLLECTION_WORKER_ENABLED,
   processing: env.PROCESSING_WORKER_ENABLED,
@@ -56,9 +70,24 @@ async function start() {
     idle = setInterval(() => {}, 60_000);
     return;
   }
+  let uri = env.MONGODB_URI;
+  let expectedDatabase: string | undefined;
+  if (roles.discoveryScheduler || roles.discoveryWorker) {
+    startupStage = "discovery_policy";
+    await loadDiscoveryPolicy(env.SOURCE_DISCOVERY_POLICY_FILE);
+    startupStage = "discovery_database";
+    const url = new URL(uri);
+    expectedDatabase = decodeURIComponent(url.pathname.slice(1));
+    if (!expectedDatabase || expectedDatabase.includes("/")) throw new Error("database_required");
+    for (const [key, value] of url.searchParams)
+      if (key.toLowerCase() === "dbname" && value !== expectedDatabase)
+        throw new Error("database_mismatch");
+    uri = mongoUriForDatabase(uri, expectedDatabase);
+  }
   databaseStarted = true;
   startupStage = "mongodb_connect";
-  const database = await connectDB(env.MONGODB_URI);
+  const database = await connectDB(uri);
+  if (expectedDatabase && database.name !== expectedDatabase) throw new Error("database_mismatch");
   database.on("error", () => logger.warn("MongoDB connection error"));
   if (stopping) return;
   startupStage = "mongodb_indexes";
@@ -71,6 +100,28 @@ async function start() {
     retentionSeconds: env.QUEUE_RETENTION_SECONDS,
     backoffMs: env.QUEUE_RETRY_BACKOFF_MS,
   };
+  const discovery =
+    roles.discoveryScheduler || roles.discoveryWorker
+      ? createDiscoveryQueue(
+          queueOptions(client("producer"), prefix, { ...retention, attempts: 3 }),
+        )
+      : undefined;
+  if (discovery) {
+    queues.push(discovery);
+    await withinDeadline(discovery.setGlobalConcurrency(1), 15000);
+    if (roles.discoveryWorker)
+      workers.push(
+        createDiscoveryWorker(
+          {
+            connection: client("worker"),
+            prefix,
+            autorun: false,
+          },
+          env.SOURCE_DISCOVERY_POLICY_FILE,
+          env.SOURCE_DISCOVERY_BATCH_SIZE,
+        ),
+      );
+  }
   const producer = roles.scheduler || roles.collection ? client("producer") : undefined;
   const collection =
     roles.scheduler && producer
@@ -156,6 +207,8 @@ async function start() {
       if (!stopping) logger.warn({ queue: listener.name }, "Queue event listener stopped");
     });
   }
+  if (roles.discoveryScheduler && discovery)
+    discoveryScheduler = startDiscoveryScheduler(discovery, env.SOURCE_DISCOVERY_INTERVAL_MS);
   if (collection && processing) {
     scheduler = startCollectionScheduler({
       intervalMs: env.COLLECTION_SCHEDULER_INTERVAL_MS,
@@ -180,7 +233,7 @@ function shutdown(reason: string, exitCode = 0) {
       await startup.catch(() => undefined);
       await drainWorkerResources(
         async () => {
-          await scheduler?.stop();
+          await Promise.all([scheduler?.stop(), discoveryScheduler?.stop()]);
         },
         workers,
         queues,

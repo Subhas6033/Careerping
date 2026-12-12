@@ -11,7 +11,7 @@ import {
 } from "@careerping/shared";
 import { Types, type ClientSession } from "mongoose";
 import { Company, type CompanyRecord } from "../models/company.model.js";
-import { isDuplicateKeyError } from "../utils/duplicate-key.js";
+import { isDuplicateKeyError, RegistrationConflict } from "../utils/duplicate-key.js";
 import {
   offsetForPage,
   readPublicCursor,
@@ -39,7 +39,9 @@ export const companyRepository = {
     const existing = await Company.findOne({ slug: value.slug }).session(session);
     if (existing) {
       if (existing.name !== value.name)
-        throw new Error("Development company slug belongs to a different display name");
+        throw new RegistrationConflict(
+          "Development company slug belongs to a different display name",
+        );
       return { company: toCompanyDto(existing), created: false };
     }
     const company = new Company(value);

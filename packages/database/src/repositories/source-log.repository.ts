@@ -11,7 +11,7 @@ import {
 import mongoose, { Types } from "mongoose";
 import { InactiveCollectionWindowError, jobRepository } from "./job.repository.js";
 import { sourceRepository } from "./source.repository.js";
-import { Source } from "../models/source.model.js";
+import { Source, grantActive } from "../models/source.model.js";
 import {
   SnapshotChunk,
   SourceLog,
@@ -478,6 +478,7 @@ export const sourceLogRepository = {
         .session(session)
         .lean();
       if (!source?.collectionWindow) return null;
+      if (!grantActive(source)) source.isEnabled = false;
       const run = await SourceLog.findOne(identity)
         .select("-manifest.jobs")
         .session(session)

@@ -8,3 +8,5 @@ export function isDuplicateKeyError(error: unknown): boolean {
   const candidate = error as DuplicateKeyLikeError;
   return candidate.code === 11000 || candidate.codeName === "DuplicateKey";
 }
+
+export class RegistrationConflict extends Error {}
