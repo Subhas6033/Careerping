@@ -1,5 +1,8 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import mongoose from "mongoose";
 import {
@@ -9,6 +12,7 @@ import {
   type Collector,
 } from "@careerping/collectors";
 import {
+  AuditLog,
   Company,
   SnapshotChunk,
   Source,
@@ -305,6 +309,7 @@ describe.skipIf(!uri)("isolated collection transactions (requires TEST_MONGODB_U
         insertedCount: 1,
         snapshotComplete: false,
       });
+      expect(await AuditLog.countDocuments({ sourceId: source.id })).toBe(0);
       await processingProcessor(processingJob(secondJob));
       const status = { complete: "succeeded", partial: "partially_succeeded", stale: "stale" }[
         mode
@@ -1129,6 +1134,139 @@ async function listSourceIdentities(sourceId: string, maxJobs: number) {
   throw new Error("Persisted jobs exceeded the expected isolation bound");
 }
 
+it.skipIf(!uri || !redisUrl)(
+  "publishes only reviewed Greenhouse fixture versions through the real queue pipeline",
+  async () => {
+    if (!uri || !redisUrl || !/^\/careerping_test(?:_[a-z0-9_-]+)?$/i.test(new URL(uri).pathname))
+      throw new Error("Dedicated test services required");
+    const name = `careerping_dev_pub_${randomBytes(8).toString("hex")}`;
+    if (Buffer.byteLength(name, "utf8") > 38)
+      throw new Error("Generated publication test database name exceeds 38 bytes");
+    const dev = mongoUriForDatabase(uri, name);
+    const pinned = new URL(dev);
+    if (pinned.pathname !== "/" + name || pinned.searchParams.get("dbName") !== name)
+      throw new Error("Publication test URI isolation failed");
+    const execute = promisify(execFile);
+    const command = async (mode: string, extra: Record<string, string> = {}) => {
+      const { stdout } = await execute(
+        process.execPath,
+        [
+          fileURLToPath(new URL("../../../packages/database/dist/seeds/index.js", import.meta.url)),
+          mode,
+        ],
+        {
+          timeout: 30000,
+          env: {
+            ...process.env,
+            ...extra,
+            NODE_ENV: "development",
+            DEV_MONGODB_URI: dev,
+            GREENHOUSE_BOARD_TOKEN: "synthetic-queue",
+            GREENHOUSE_COMPANY_NAME: "Synthetic Queue",
+            GREENHOUSE_COMPANY_SLUG: "synthetic-queue",
+            GREENHOUSE_BOARD_AUTHORIZED: "true",
+            PUBLICATION_DRY_RUN: "false",
+            PUBLICATION_OPERATOR: "fixture",
+            PUBLICATION_REF: "fixture-license",
+            PUBLICATION_REASON: "fixture-withdrawn",
+          },
+        },
+      );
+      return JSON.parse(stdout);
+    };
+    const inspect = async (target: string, id: string) => {
+      const {
+        results: [result],
+      } = await command("inspect-publication", { PUBLICATION_TARGET: target, PUBLICATION_ID: id });
+      return {
+        PUBLICATION_ID: id,
+        PUBLICATION_TOKEN: result.reviewToken,
+        PUBLICATION_HASH: result.hash ?? "",
+      };
+    };
+    const { app } = await import("../../server/src/app.js");
+    const server = app.listen(0, "127.0.0.1");
+    try {
+      const { companyId, sourceId } = await command("register-greenhouse");
+      await command("enable-greenhouse");
+      await connectDB(dev);
+      if (mongoose.connection.name !== name) throw new Error("Unexpected publication database");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing local test port");
+      const status = async (path: string) =>
+        (await fetch("http://127.0.0.1:" + address.port + "/api/v1/" + path)).status;
+      let title = "Synthetic Engineer";
+      const collector = createGreenhouseCollector(
+        {
+          timeoutMs: 5000,
+          maxResponseBytes: DEFAULT_GREENHOUSE_RESPONSE_BYTES,
+          concurrency: 1,
+          requestsPerMinute: 120,
+          maxJobs: 5,
+        },
+        {
+          async read() {
+            return {
+              jobs: [
+                {
+                  id: 11,
+                  internal_job_id: 11,
+                  title,
+                  updated_at: "2026-01-01T00:00:00Z",
+                  absolute_url: "https://example.invalid/jobs/11",
+                },
+              ],
+              meta: { total: 1 },
+            };
+          },
+        },
+      );
+      await withGreenhousePipeline(redisUrl, collector, async (runNext) => {
+        const run = async () => {
+          await Source.updateOne(
+            { _id: sourceId },
+            { $set: { nextCollectionAt: new Date(Date.now() - 50) } },
+          );
+          expect((await runNext(sourceId)).status).toBe("succeeded");
+        };
+        await run();
+        const job = await jobRepository.findByExternalId(sourceId, "11");
+        if (!job) throw new Error("Missing fixture job");
+        const path = "jobs/" + job.id;
+        expect(await status(path)).toBe(404);
+        await command("approve-company", await inspect("company", companyId));
+        expect(await status("companies/" + companyId)).toBe(200);
+        expect(await status(path)).toBe(404);
+        const first = await inspect("job", job.id);
+        await command("approve-job", first);
+        expect(await status(path)).toBe(200);
+        await run();
+        expect(await status(path)).toBe(200);
+        expect(await AuditLog.countDocuments({ targetId: job.id })).toBe(1);
+        title = "Synthetic Engineer Revised";
+        await run();
+        expect(await status(path)).toBe(404);
+        await expect(command("approve-job", first)).rejects.toMatchObject({ code: 1 });
+        const revised = await inspect("job", job.id);
+        expect(revised.PUBLICATION_HASH).not.toBe(first.PUBLICATION_HASH);
+        await command("approve-job", revised);
+        expect(await status(path)).toBe(200);
+        await command("revoke-job", revised);
+        expect(await status(path)).toBe(404);
+      });
+    } finally {
+      server.close();
+      try {
+        if (mongoose.connection.name === name && mongoose.connection.readyState === 1)
+          await mongoose.connection.dropDatabase();
+      } finally {
+        await disconnectDB();
+      }
+    }
+  },
+  120000,
+);
+
 it.skipIf(process.env.GREENHOUSE_LIVE_SMOKE_AUTHORIZED !== "true")(
   "authorized Greenhouse live smoke",
   async () => {
@@ -1178,7 +1316,7 @@ it.skipIf(process.env.GREENHOUSE_LIVE_SMOKE_AUTHORIZED !== "true")(
     if (!limits.success) throw new Error("Invalid smoke limits");
     const options = limits.data;
     let failed = false;
-    const isolation = `careerping_dev_smoke_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const isolation = `careerping_dev_pub_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     try {
       await connectDB(mongoUriForDatabase(devUri, isolation));
       if (mongoose.connection.name !== isolation)

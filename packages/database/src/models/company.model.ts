@@ -3,6 +3,7 @@ import type { CompanyInput } from "@careerping/shared";
 
 export interface CompanyRecord extends Omit<CompanyInput, "isActive"> {
   isActive: boolean;
+  publicationRevision?: number;
   isPublic?: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -13,6 +14,7 @@ export type CompanyModelType = Model<CompanyRecord>;
 
 const companySchema = new Schema<CompanyRecord>(
   {
+    publicationRevision: Number,
     isPublic: { type: Boolean, default: false },
     name: { type: String, required: true, trim: true, minlength: 1, maxlength: 160 },
     slug: {

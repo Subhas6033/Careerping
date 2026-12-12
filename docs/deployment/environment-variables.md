@@ -20,7 +20,7 @@ Use existing `.env.example` files and actual Zod config as authoritative. The ta
 | Local development | DEV_MONGODB_URI                                                                                   | Dedicated database named `careerping_dev` or `careerping_dev_*`; required by the explicit seed command     | Current for core DB fixtures           |
 | Tests             | TEST_MONGODB_URI                                                                                  | Dedicated database named `careerping_test` or `careerping_test_*`; required for database integration tests | Current for database integration tests |
 
-Keep secrets in server and worker `.env`, never frontend `NEXT_PUBLIC_*`. The web app uses only public API configuration; check its existing variable names before setting them. URL-encode Atlas credentials and keep TLS enabled. Containers on a shared network should use `redis://redis:6379` when the service is named redis; host-based development uses 6380. Validate required settings at startup and redact values from logs.
+Keep secrets in server and worker `.env`, never frontend `NEXT_PUBLIC_*`. Set `NEXT_PUBLIC_API_URL` to the public Express API base including `/api/v1`. Local development defaults to `http://localhost:5000/api/v1`. Next.js embeds this value into the production browser bundle at build time. URL-encode Atlas credentials and keep TLS enabled. Containers on a shared network should use `redis://redis:6379` when the service is named redis; host-based development uses 6380. Validate required settings at startup and redact values from logs.
 
 Verify ignore rules with `git check-ignore .env apps/server/.env apps/workers/.env apps/web/.env.local`. Do not commit secret examples, tokens or database exports.
 
@@ -65,12 +65,30 @@ The large-board Vitest deadline is twice the configured per-run budget plus 90,0
 | `DEV_MONGODB_URI` | Unset | Dedicated development MongoDB for source commands and live smoke isolation |
 | `GREENHOUSE_BOARD_TOKEN` | Unset | Operator-supplied board URL token for source commands and smoke |
 | `GREENHOUSE_COMPANY_SLUG` | Unset | Explicit development company identity |
-| `GREENHOUSE_BOARD_AUTHORIZED` | Unset | Set to `true` for development registration and enablement |
+| `GREENHOUSE_BOARD_AUTHORIZED` | Unset | Set to `true` for registration and enablement only with explicit authorization to collect and store the board content |
 | `GREENHOUSE_LIVE_SMOKE_AUTHORIZED` | Unset | Set to `true` only with explicit authorization for live requests |
-| `GREENHOUSE_COMPANY_NAME` | Unset | Explicit company name for the isolated live smoke |
+| `GREENHOUSE_COMPANY_NAME` | Unset | Required for registration and isolated live smoke. Registration reuse requires an exact trimmed match |
 | `GREENHOUSE_SMOKE_REDIS_URL` | Unset | Private Redis URL for the isolated live smoke |
 
 | GREENHOUSE_SMOKE_MAX_JOBS | 1500 | Optional live smoke raw-record cap, range 1–2,500 |
 | GREENHOUSE_SMOKE_MAX_RESPONSE_BYTES | 16777216 | Optional live smoke response ceiling, range 1 KiB–32 MiB |
 | GREENHOUSE_SMOKE_POLL_SECONDS | 120 | Minimum delay after the first run, range 60–300 seconds within the authorized budget |
 | GREENHOUSE_SMOKE_RUN_TIMEOUT_MS | 600000 | Per-run collection and processing budget, range 120,000–600,000 ms, measured from the due time after waiting for the source poll |
+
+## Development publication operator
+
+Use the [operator runbook](local-development.md#publication-review) in a private shell. Only `NODE_ENV=development` and a dedicated `DEV_MONGODB_URI` are accepted. None of these inputs belong in browser configuration.
+
+| Variable | Meaning |
+| --- | --- |
+| `PUBLICATION_TARGET` | Inspection requires `company` or `job`. Other commands derive the target type from their name. |
+| `PUBLICATION_ID` | Single target, 24 hexadecimal ObjectId digits |
+| `PUBLICATION_OPERATOR` | Required for mutations and their previews. ASCII alphanumeric first, then letters, digits, dots, underscores or hyphens, up to 80 characters |
+| `PUBLICATION_REF` | Required redistribution reference for single approval. Use an opaque internal ID, 2–120 characters, same alphabet as operator plus colon |
+| `PUBLICATION_REASON` | Required revocation reason code, same syntax as reference |
+| `PUBLICATION_HASH` | Persisted job content SHA-256 from the inspected review, 64 lowercase hex digits |
+| `PUBLICATION_TOKEN` | Review generation digest from inspection for single approvals and revocations, 64 lowercase hex digits. This is a concurrency check, not a credential. |
+| `PUBLICATION_DRY_RUN` | Optional exact `true` or `false`. Defaults to false. Inspection always runs read-only. |
+| `PUBLICATION_REVIEWS` | JSON array of 1–20 distinct objects containing `id`, `hash`, `reviewToken` and `authorizationRef`, up to 16,384 characters total |
+
+Never put credentials, agreement text, personal data or URLs in a reference, operator ID or reason. Use a nonsecret code that resolves in your restricted records system. Collection authorization flags do not confer publication rights.

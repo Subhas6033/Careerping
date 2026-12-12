@@ -150,6 +150,7 @@ export const jobRepository = {
               ...(reopening ? { status: JobStatus.ACTIVE } : {}),
               ...(!sameContent && incomingHash ? { contentHash: incomingHash } : {}),
             },
+            ...(!sameContent ? { $inc: { publicationRevision: 1 } } : {}),
             $max: latestDates,
             ...(reopening ? { $unset: { expiredAt: 1 } } : {}),
           },
@@ -264,7 +265,18 @@ export const jobRepository = {
     const rows = await Job.aggregate<PublicJobRow>([
       { $match: match },
       // Browse can use an index-ordered scan. Search joins before its bounded top-k sort.
-      ...(q ? [{ $project: { ...publicJobFields, companyId: 1 } }] : []),
+      ...(q
+        ? [
+            {
+              $project: {
+                ...publicJobFields,
+                companyId: 1,
+                sourceId: 1,
+                approvedSourceRevision: 1,
+              },
+            },
+          ]
+        : []),
       ...(q ? [...join, ordering] : [ordering, ...join]),
       { $limit: limit + 1 },
       { $project: publicJobFields },
@@ -421,7 +433,10 @@ export const jobRepository = {
             lastSeenAt: { $lte: run.startedAt },
             ...(externalIds.length ? { externalId: { $nin: externalIds } } : {}),
           },
-          { $set: { status: JobStatus.EXPIRED, expiredAt: run.completedAt } },
+          {
+            $set: { status: JobStatus.EXPIRED, expiredAt: run.completedAt, isPublic: false },
+            $inc: { publicationRevision: 1 },
+          },
           { runValidators: true, session },
         );
         expiredCount = result.modifiedCount;
@@ -524,6 +539,40 @@ function publicCompanyJoin(): PipelineStage[] {
       },
     },
     { $unwind: "$company" },
+    // Managed reviews are bound to an enabled source generation. Older explicit
+    // approvals and the disabled synthetic fixture predate this binding.
+    {
+      $lookup: {
+        from: Source.collection.name,
+        localField: "sourceId",
+        foreignField: "_id",
+        as: "approvalSource",
+        pipeline: [
+          { $match: { isEnabled: true } },
+          { $project: { companyId: 1, publicationRevision: 1 } },
+        ],
+      },
+    },
+    {
+      $match: {
+        $or: [
+          { approvedSourceRevision: { $exists: false } },
+          {
+            $expr: {
+              $and: [
+                { $eq: ["$companyId", { $first: "$approvalSource.companyId" }] },
+                {
+                  $eq: [
+                    "$approvedSourceRevision",
+                    { $ifNull: [{ $first: "$approvalSource.publicationRevision" }, 0] },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
   ];
 }
 

@@ -14,6 +14,7 @@ export interface SourceRecord {
   provider: JobSourceProvider;
   externalKey: string;
   endpointUrl?: string;
+  publicationRevision?: number;
   isEnabled: boolean;
   status: SourceStatus;
   pollingIntervalSeconds: number;
@@ -52,6 +53,7 @@ const sourceSchema = new Schema<SourceRecord>(
     provider: { type: String, enum: JOB_SOURCE_PROVIDERS, required: true },
     externalKey: { type: String, required: true, trim: true, minlength: 1, maxlength: 200 },
     endpointUrl: { type: String, trim: true, maxlength: 2048, validate: endpointValidator },
+    publicationRevision: Number,
     isEnabled: { type: Boolean, default: false, required: true },
     status: {
       type: String,
