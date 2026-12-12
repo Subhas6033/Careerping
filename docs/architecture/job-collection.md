@@ -81,6 +81,14 @@ The transport uses Node HTTPS with an exact hostname allowlist, default HTTPS po
 
 HTTP 200 must contain complete UTF-8 JSON with `application/json` content type. The transport requests identity encoding and rejects compressed responses, so the byte ceiling applies directly to accepted decoded bodies. The deadline includes rate-limit waiting, DNS, connection, and body transfer. Provider concurrency and start-rate limits apply per worker process. Coordinate replicas to stay within the board owner's approved request budget. HTTP 404, malformed data, policy violations and oversized responses are permanent for the run. HTTP 429, 408, 5xx, temporary network errors, and timeouts can retry through BullMQ. An applicable `Retry-After` on 429 or 503 sets the next eligible retry or next source poll if it outlasts the collection window. A 24-day upper bound keeps very large headers within supported timer ranges.
 
+### Development registration
+
+The development CLI atomically creates or reuses a company and registers a disabled Greenhouse source. It uses the existing unique company slug, compound source identity, and MongoDB transaction support. A company match requires an exact trimmed display name. Legacy sources are checked by board token across companies and reused only when the binding and configuration agree. A conflicting board identifier in legacy provider configuration also blocks registration. Separate board tokens may belong to the same company. For new registrations, the first 96 bits of SHA-256 over `greenhouse:<exact board token>` form the source ID. This ID makes concurrent claims contend on the existing MongoDB unique ID index even when they use different company slugs. Existing IDs are preserved. This cross-company guarantee applies to the registration command. Generic source writes still use the company-scoped identity.
+
+Duplicate-key races restart the transaction with a fresh snapshot, subject to a bounded retry. If a conflicting association wins, the losing registration rolls back, including any company it inserted. After interruption, rerun the same command to retrieve the committed IDs or retry an aborted insert. Existing records are read without writes on reuse.
+
+Authorization to collect and store is required for registration and activation. Discovery and public redistribution have their own permissions. Registration and activation leave the company and job approval flags alone. See the [development commands](../deployment/local-development.md#register-an-authorized-greenhouse-board) and [public visibility policy](../api/jobs.md).
+
 ## Greenhouse field mapping
 
 | Greenhouse field | CareerPing destination |

@@ -1,4 +1,11 @@
-import { SourceStatus, sourceSchema, type SourceDto, type SourceInput } from "@careerping/shared";
+import { createHash } from "node:crypto";
+import {
+  greenhouseBoardTokenSchema,
+  SourceStatus,
+  sourceSchema,
+  type SourceDto,
+  type SourceInput,
+} from "@careerping/shared";
 import { Types, type ClientSession } from "mongoose";
 import { Company } from "../models/company.model.js";
 import { Source, type SourceRecord, type CollectionWindow } from "../models/source.model.js";
@@ -35,6 +42,48 @@ export const sourceRepository = {
       nextCollectionAt: parseDate(value.nextCollectionAt),
     });
     return toSourceDto(source);
+  },
+
+  async registerGreenhouse(companyId: string, board: string, session: ClientSession) {
+    const identity = {
+      companyId: parseObjectId(companyId, "companyId"),
+      provider: "greenhouse",
+      externalKey: greenhouseBoardTokenSchema.parse(board),
+    } as const;
+    if (!(await Company.exists({ _id: identity.companyId }).session(session)))
+      throw new TypeError("Source company does not exist");
+    const existing = await Source.find({
+      provider: identity.provider,
+      $or: [{ externalKey: board }, { "providerConfig.boardIdentifier": board }],
+    })
+      .session(session)
+      .limit(2);
+
+    if (
+      existing.length > 1 ||
+      existing.some((source) => !source.companyId.equals(identity.companyId))
+    )
+      throw new Error("Development Greenhouse board is already associated with another company");
+
+    const source = existing[0];
+    if (source && source.externalKey !== board)
+      throw new Error("Development Greenhouse board conflicts with an existing external key");
+    if (source) return { source: toSourceDto(source), created: false };
+
+    // The existing compound index scopes identity to a company. A stable insert ID
+    // makes competing registrations of the same board contend across company slugs.
+    const id = createHash("sha256")
+      .update("greenhouse:" + board)
+      .digest("hex")
+      .slice(0, 24);
+    const registered = new Source({
+      ...identity,
+      _id: id,
+      isEnabled: false,
+      providerConfig: { boardIdentifier: board },
+    });
+    await registered.save({ session });
+    return { source: toSourceDto(registered), created: true };
   },
 
   async upsert(input: SourceInput): Promise<SourceDto> {

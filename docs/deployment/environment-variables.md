@@ -65,9 +65,9 @@ The large-board Vitest deadline is twice the configured per-run budget plus 90,0
 | `DEV_MONGODB_URI` | Unset | Dedicated development MongoDB for source commands and live smoke isolation |
 | `GREENHOUSE_BOARD_TOKEN` | Unset | Operator-supplied board URL token for source commands and smoke |
 | `GREENHOUSE_COMPANY_SLUG` | Unset | Explicit development company identity |
-| `GREENHOUSE_BOARD_AUTHORIZED` | Unset | Set to `true` for development registration and enablement |
+| `GREENHOUSE_BOARD_AUTHORIZED` | Unset | Set to `true` for registration and enablement only with explicit authorization to collect and store the board content |
 | `GREENHOUSE_LIVE_SMOKE_AUTHORIZED` | Unset | Set to `true` only with explicit authorization for live requests |
-| `GREENHOUSE_COMPANY_NAME` | Unset | Explicit company name for the isolated live smoke |
+| `GREENHOUSE_COMPANY_NAME` | Unset | Required for registration and isolated live smoke. Registration reuse requires an exact trimmed match |
 | `GREENHOUSE_SMOKE_REDIS_URL` | Unset | Private Redis URL for the isolated live smoke |
 
 | GREENHOUSE_SMOKE_MAX_JOBS | 1500 | Optional live smoke raw-record cap, range 1–2,500 |

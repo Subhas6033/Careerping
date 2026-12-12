@@ -65,3 +65,11 @@ Update this file after each verified milestone. Record evidence, not estimated p
 - Verified forced lint (12/12 tasks), typecheck (21/21), tests (12/12), and build (12/12). Vitest reported 141 passed, zero failed, and one skipped opt-in live provider test. Integration tests used isolated local MongoDB and Redis.
 - Verified the compiled server with an empty development database, then seeded it twice and confirmed six public jobs and two public companies. Checked health, listings, details, search, filtering, pagination, 400 and 404 responses, and clean SIGTERM shutdown.
 - Deferred frontend integration, publisher tooling, automatic expiration, and production query benchmarking.
+
+## Phase 5.1.1 secure Greenhouse source registration
+
+- Replaced the prerequisite company insert with a transactional create-or-reuse operation using the validated company slug and display name.
+- New sources remain disabled and new companies private. Repeated registration preserves existing company and source fields. A conflicting board association aborts registration, including any pending company insert.
+- Registration and activation require explicit authorization to collect and store board content. Redistribution still requires separate company and job approval. Operator publication tooling remains deferred.
+- Added compiled CLI regression coverage for input and database safety, concurrent registrations, rollback, preservation of source state, and synthetic fixture compatibility. See the [development commands](docs/deployment/local-development.md#register-an-authorized-greenhouse-board).
+- Verified forced lint (12/12 tasks), typecheck (21/21), tests (12/12), and build (12/12). Isolated MongoDB and Redis verification finished with 159 passing cases and one skipped opt-in live smoke. A separate snapshot of the discovery UI at `175e193` passed eight Vitest and six mocked Chromium tests.

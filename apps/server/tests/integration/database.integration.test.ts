@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import mongoose from "mongoose";
@@ -493,6 +496,266 @@ async function putPublicJob(
   if (isPublic) await Job.updateOne({ _id: job.id }, { $set: { isPublic: true } });
   return job.id;
 }
+
+const seedCli = fileURLToPath(
+  new URL("../../../../packages/database/dist/seeds/index.js", import.meta.url),
+);
+const runSeed = promisify(execFile);
+const registrationDatabase = `careerping_dev_reg_${randomBytes(8).toString("hex")}`;
+
+if (Buffer.byteLength(registrationDatabase, "utf8") > 38) {
+  throw new Error("Generated registration test database name exceeds 38 bytes");
+}
+const registrationUri = isolated && mongoUriForDatabase(isolated.uri, registrationDatabase);
+
+function seedCommand(mode = "register-greenhouse", overrides: Record<string, string> = {}) {
+  return runSeed(process.execPath, [seedCli, mode], {
+    env: {
+      ...process.env,
+      NODE_ENV: "development",
+      DEV_MONGODB_URI: registrationUri ?? "mongodb://127.0.0.1:1/careerping_dev_validation",
+      GREENHOUSE_BOARD_AUTHORIZED: "true",
+      GREENHOUSE_BOARD_TOKEN: "synthetic-registration-board",
+      GREENHOUSE_COMPANY_SLUG: " Synthetic_Registration ",
+      GREENHOUSE_COMPANY_NAME: "Synthetic Registration",
+      ...overrides,
+    },
+    timeout: 60_000,
+  });
+}
+
+describe("Greenhouse registration input safety", () => {
+  it.each([
+    [{ NODE_ENV: "production" }, "Seed command requires NODE_ENV=development"],
+    [{ GREENHOUSE_BOARD_AUTHORIZED: "" }, "explicit collection and storage authorization"],
+    [{ GREENHOUSE_COMPANY_SLUG: "../invalid" }, "company slug is invalid"],
+    [{ GREENHOUSE_COMPANY_SLUG: "CareerPing_Synthetic_Studio" }, "reserved for synthetic fixtures"],
+    [{ GREENHOUSE_COMPANY_NAME: "" }, "company display name"],
+    [{ GREENHOUSE_COMPANY_NAME: "   " }, "company display name"],
+    [{ GREENHOUSE_COMPANY_NAME: "example\u0007invalid" }, "company display name"],
+    [{ GREENHOUSE_BOARD_TOKEN: "board?credential=secret" }, "board token required"],
+    [
+      { DEV_MONGODB_URI: "", MONGODB_URI: "mongodb://localhost/careerping" },
+      "DEV_MONGODB_URI is required",
+    ],
+    [
+      { DEV_MONGODB_URI: "mongodb://localhost/careerping_dev?DBName=secret" },
+      "dedicated careerping_dev",
+    ],
+    [{ DEV_MONGODB_URI: "mongodb://user:secret@localhost/careerping" }, "dedicated careerping_dev"],
+    [
+      { DEV_MONGODB_URI: "mongodb://user:secret@localhost/careerping_dev?tlsInsecure=true" },
+      "TLS verification",
+    ],
+    [
+      { DEV_MONGODB_URI: "mongodb://user:secret@localhost/careerping_dev/other" },
+      "dedicated careerping_dev",
+    ],
+  ] as const)(
+    "rejects unsafe input before opening a connection (%#)",
+    async (overrides, message) => {
+      const result = seedCommand("register-greenhouse", overrides);
+      await expect(result).rejects.toMatchObject({
+        code: 1,
+        stdout: "",
+        stderr: expect.stringContaining(message),
+      });
+      // The CLI error must never include its inputs or credentials.
+      await expect(result).rejects.toMatchObject({ stderr: expect.not.stringContaining("secret") });
+    },
+  );
+});
+
+describe.skipIf(!registrationUri)("Greenhouse development registration CLI", () => {
+  beforeAll(async () => {
+    if (!registrationUri) throw new Error("TEST_MONGODB_URI is required");
+    await connectDB(registrationUri);
+    expect(mongoose.connection.name).toBe(registrationDatabase);
+    await initializeCoreIndexes();
+  }, 30_000);
+
+  afterAll(async () => {
+    if (mongoose.connection.name === registrationDatabase) await mongoose.connection.dropDatabase();
+    await disconnectDB();
+  }, 30_000);
+
+  it("creates one private company and disabled source under concurrent registration", async () => {
+    const attempts = await Promise.all(Array.from({ length: 5 }, () => seedCommand()));
+    const rows = attempts.map(({ stdout }) => JSON.parse(stdout.trim()));
+    const first = rows[0];
+    expect(rows.filter((row) => row.company === "created")).toHaveLength(1);
+    expect(rows.filter((row) => row.source === "created")).toHaveLength(1);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        companyId: first.companyId,
+        companySlug: "synthetic-registration",
+        sourceId: first.sourceId,
+        provider: "greenhouse",
+        boardIdentifier: "synthetic-registration-board",
+        enabled: false,
+        activationRequired: true,
+      });
+    }
+    expect(await Company.countDocuments()).toBe(1);
+    expect(await Source.countDocuments()).toBe(1);
+    expect(await SourceLog.countDocuments()).toBe(0);
+    expect(await Job.countDocuments()).toBe(0);
+    expect(await Source.findById(first.sourceId)).toMatchObject({
+      providerConfig: { boardIdentifier: first.boardIdentifier },
+      pollingIntervalSeconds: 300,
+    });
+    expect(await Company.findById(first.companyId)).toMatchObject({ isPublic: false });
+    expect(await companyRepository.findPublicById(first.companyId)).toBeNull();
+  }, 60_000);
+
+  it("preserves health, reservations, configuration, and state of a pre-existing source", async () => {
+    const company = await companyRepository.create({
+      slug: "legacy-company",
+      name: "Legacy Company",
+      industry: "Test industry",
+      isActive: true,
+    });
+    const board = "legacy-test-board";
+    const env = {
+      GREENHOUSE_COMPANY_SLUG: company.slug,
+      GREENHOUSE_COMPANY_NAME: company.name,
+      GREENHOUSE_BOARD_TOKEN: board,
+    };
+    const source = await sourceRepository.create({
+      companyId: company.id,
+      provider: "greenhouse",
+      externalKey: board,
+      isEnabled: false,
+      pollingIntervalSeconds: 900,
+      providerConfig: { boardIdentifier: board },
+    });
+    await expect(
+      seedCommand("enable-greenhouse", { ...env, GREENHOUSE_BOARD_AUTHORIZED: "" }),
+    ).rejects.toMatchObject({ code: 1 });
+    await seedCommand("enable-greenhouse", env);
+    const now = new Date();
+    await Source.updateOne(
+      { _id: source.id },
+      {
+        $set: {
+          consecutiveFailures: 2,
+          lastError: "secret internal health details",
+          lastCheckedAt: now,
+          collectionWindow: { scheduledAt: now, reservedAt: now, reviewAt: now },
+        },
+      },
+    );
+    const saved = await Source.findById(source.id).lean();
+    const savedCompany = await Company.findById(company.id).lean();
+    for (let repeat = 0; repeat < 2; repeat += 1) {
+      const { stdout } = await seedCommand("register-greenhouse", env);
+      expect(JSON.parse(stdout)).toMatchObject({
+        company: "reused",
+        source: "reused",
+        sourceId: source.id,
+        enabled: true,
+        activationRequired: false,
+      });
+      expect(stdout).not.toContain("secret");
+    }
+    expect(await Source.findById(source.id).lean()).toEqual(saved);
+    expect(await Company.findById(company.id).lean()).toEqual(savedCompany);
+    const inspected = await seedCommand("inspect-greenhouse", {
+      ...env,
+      GREENHOUSE_BOARD_AUTHORIZED: "",
+    });
+    expect(JSON.parse(inspected.stdout)).toMatchObject({
+      enabled: true,
+      pollingIntervalSeconds: 900,
+    });
+    expect(inspected.stdout).not.toContain("secret");
+    const disabled = await seedCommand("disable-greenhouse", {
+      ...env,
+      GREENHOUSE_BOARD_AUTHORIZED: "",
+    });
+    expect(JSON.parse(disabled.stdout)).toMatchObject({ enabled: false });
+  }, 60_000);
+
+  it("rejects name collisions and rolls back the losing company in a cross-company race", async () => {
+    const board = "synthetic-cross-company";
+    const attempts = await Promise.allSettled(
+      ["alpha", "beta"].map((slug) =>
+        seedCommand("register-greenhouse", {
+          GREENHOUSE_BOARD_TOKEN: board,
+          GREENHOUSE_COMPANY_SLUG: slug,
+        }),
+      ),
+    );
+    const successes = attempts.filter((attempt) => attempt.status === "fulfilled");
+    const failures = attempts.filter((attempt) => attempt.status === "rejected");
+    expect(successes).toHaveLength(1);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.reason).toMatchObject({
+      stderr: expect.stringContaining("board is already associated with another company"),
+    });
+    expect(await Company.countDocuments({ slug: { $in: ["alpha", "beta"] } })).toBe(1);
+    expect(await Source.countDocuments({ externalKey: board })).toBe(1);
+
+    const winner = await Company.findOne({ slug: { $in: ["alpha", "beta"] } }).orFail();
+    await expect(
+      seedCommand("register-greenhouse", {
+        GREENHOUSE_COMPANY_SLUG: winner.slug,
+        GREENHOUSE_COMPANY_NAME: "Unrelated Company",
+        GREENHOUSE_BOARD_TOKEN: "another-synthetic-board",
+      }),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining("different display name") });
+    expect(await Source.countDocuments({ externalKey: "another-synthetic-board" })).toBe(0);
+  }, 60_000);
+
+  it("adds a board to an existing company and rejects contradictory legacy identities", async () => {
+    const company = await companyRepository.create({
+      slug: "existing",
+      name: "Existing",
+      isActive: false,
+    });
+    const env = { GREENHOUSE_COMPANY_SLUG: company.slug, GREENHOUSE_COMPANY_NAME: company.name };
+    const before = await Company.findById(company.id).lean();
+    const result = await seedCommand("register-greenhouse", {
+      ...env,
+      GREENHOUSE_BOARD_TOKEN: "new-board",
+    });
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      company: "reused",
+      companyId: company.id,
+      source: "created",
+      enabled: false,
+    });
+    const legacy = await sourceRepository.create({
+      companyId: company.id,
+      provider: "greenhouse",
+      externalKey: "old-key",
+      providerConfig: { boardIdentifier: "other-board" },
+      isEnabled: false,
+    });
+    const saved = await Source.findById(legacy.id).lean();
+    for (const board of ["old-key", "other-board"]) {
+      await expect(
+        seedCommand("register-greenhouse", { ...env, GREENHOUSE_BOARD_TOKEN: board }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringMatching(
+          /incompatible endpoint|conflicts with an existing external key/,
+        ),
+      });
+    }
+    expect(await Company.findById(company.id).lean()).toEqual(before);
+    expect(await Source.countDocuments({ companyId: company.id })).toBe(2);
+    expect(await Source.findById(legacy.id).lean()).toEqual(saved);
+  }, 60_000);
+
+  it("still seeds synthetic public, private, and expired fixtures with disabled sources", async () => {
+    await seedCommand("fixtures");
+    const sources = await Source.find({ externalKey: "development-fixture-board" }).lean();
+    expect(sources).toHaveLength(2);
+    expect(sources.every(({ isEnabled }) => !isEnabled)).toBe(true);
+    expect(await Job.countDocuments({ sourceId: { $in: sources.map(({ _id }) => _id) } })).toBe(10);
+    expect(await SourceLog.countDocuments()).toBe(0);
+  }, 60_000);
+});
 
 function createIsolatedTestUri(input: string): { uri: string; databaseName: string } {
   const url = new URL(input);
